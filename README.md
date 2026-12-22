@@ -123,6 +123,7 @@ Walks MiniMax H3 text-to-video+audio with the pack's own forward of the pruned i
   - `octaves` (default): one evaluation per doubling of the odds `(1 - sigma) / sigma`, run to sigma 0. 10 evaluations at 864x480, 12 at 2560x1440.
   - `steps`: H3's own schedule with the given number of steps.
   - `levels`: one evaluation per level of the token grid, stopping at sigma 0.8.
+- Coarse evaluations: an evaluation that lands at odds `(1 - sigma) / sigma` of 1/16 or less decides nothing finer than 4 tokens across, so it runs on every second video token in height and width (every frame, all text and audio tokens); the skipped tokens keep their own noise and take the interpolated estimate. At 864x480 that is the first 4 of the 10 `octaves` evaluations, each on 4,144 of 14,985 video tokens.
 - Output: `LATENT`
 - Needs: an NVIDIA card with room for the 18 GB of weights, and Comfy Kitchen's CUDA backend (ships with ComfyUI)
 - Limits: text-to-video only (no keyframes or references yet)

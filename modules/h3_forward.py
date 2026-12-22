@@ -408,20 +408,84 @@ def refine_text(states, path, device="cuda"):
     return x.unsqueeze(0)
 
 
-def walk(w, text, noise_v, noise_a, sigmas, log=print, step_cb=None, attention=None):
+SPACED_ODDS = 1.0 / 16.0   # a call landing at odds (1 - sigma) / sigma no finer than this decides nothing under 4 tokens across
+
+
+def _every_second(n):
+    """every second position of n, both ends kept, so nothing is ever extrapolated"""
+    return list(range(n)) if n <= 2 else sorted(set(range(0, n, 2)) | {n - 1})
+
+
+def _lin_matrix(known, allp, device):
+    """[len(allp), len(known)]: each position as the linear mix of the two known positions around it (a known one maps to itself)"""
+    known, allp = torch.as_tensor(known, dtype=torch.float64), torch.as_tensor(allp, dtype=torch.float64)
+    hi = torch.searchsorted(known, allp.contiguous()).clamp(1, len(known) - 1)
+    lo = hi - 1
+    wgt = ((allp - known[lo]) / (known[hi] - known[lo])).clamp(0, 1)
+    m = torch.zeros(len(allp), len(known), dtype=torch.float64)
+    r = torch.arange(len(allp))
+    m[r, lo] = 1 - wgt
+    m[r, hi] += wgt
+    return m.float().to(device)
+
+
+class Spaced:
+    """A coarse call's tokens: every second video token in height and width, at its true position, every frame, with all
+    of the text and audio. A skipped token keeps its own noise and state; its estimate of the clip is the linear
+    interpolation, at true positions, of the evaluated tokens' estimates:
+        g = x - sigma * velocity on the evaluated tokens,   g_all = interpolate(g),   velocity_all = (x - g_all) / sigma.
+    Nothing is pooled and no noise is copied. Every second latent frame as well, or every fourth token, leaves a grey
+    haze over the clip, so the spacing is 2 in height and width and no more."""
+    def __init__(self, w, Cw, shape):
+        L, lt, lh, lw, at = shape
+        nh, nw = lh // 2, lw // 2
+        dev = Cw["table"].device
+        pos, seg = layout(L, lt, lh, lw, at)
+        base = seg["video"][0]
+        sh, sw = _every_second(nh), _every_second(nw)
+        rows = torch.tensor([base + t * nh * nw + h * nw + x for t in range(lt) for h in sh for x in sw])
+        table = rotary(torch.cat([pos[:base], pos[rows]]), w["rope.inv_freq"].float(), dev)
+        self.Cw = dict(seg={"text": seg["text"], "audio": seg["audio"], "video": (base, base + len(rows))}, table=table,
+                       blocks=Cw["blocks"], finals=Cw["finals"])
+        ph, pw = [2 * i + d for i in sh for d in (0, 1)], [2 * i + d for i in sw for d in (0, 1)]
+        self.ih, self.iw = torch.tensor(ph, device=dev), torch.tensor(pw, device=dev)
+        self.mh, self.mw = _lin_matrix(ph, range(lh), dev), _lin_matrix(pw, range(lw), dev)
+        self.tokens = len(rows)
+
+    def velocity(self, w, j, sigma, xv, xa, text, attention):
+        sub = xv.index_select(3, self.ih).index_select(4, self.iw)
+        mv, ma = call(w, self.Cw, j, sub.to(torch.bfloat16), xa.to(torch.bfloat16), text, attention=attention)
+        g = torch.einsum("bcthw,Hh,Ww->bctHW", sub - sigma * mv.float(), self.mh, self.mw)
+        return (xv - g) / sigma, ma
+
+
+def spaced_call(landing_sigma, lh, lw):
+    """True when the call that lands on this sigma decides only structure 4 tokens across or coarser (and the grid has them)."""
+    return landing_sigma > 0 and (1.0 - landing_sigma) / landing_sigma <= SPACED_ODDS * (1 + 1e-9) and min(lh // 2, lw // 2) >= 4
+
+
+def walk(w, text, noise_v, noise_a, sigmas, log=print, step_cb=None, attention=None, spaced=False):
     """Each stream walks on its own sigma (audio's is the video's, shifted 12 -> 3), first order:
-    x' = x + (sigma' - sigma) * velocity. Latents stay f32 between calls, in the streams' own units."""
+    x' = x + (sigma' - sigma) * velocity. Latents stay f32 between calls, in the streams' own units.
+    spaced: the calls that decide only coarse structure (`spaced_call`) run on every second token (`Spaced`); 864x480 on the
+    own-clock schedule: the first 4 of 10 calls on 4,144 of 14,985 video tokens, 0.8 s a call against 2.4-3.5 s."""
     sv = [float(s) for s in sigmas]
     sa = [float(time_shift_sigma(torch.tensor(s, dtype=torch.float64), SHIFT_V, SHIFT_A)) if s > 0 else 0.0 for s in sv]
     n = sum(1 for s in sv[:-1] if s > 0)
     shape = (text.shape[1],) + tuple(noise_v.shape[2:]) + (noise_a.shape[-1],)
     t0 = time.perf_counter()
     Cw = walk_constants(w, sv[:n], shape)
-    torch.cuda.synchronize(); log(f"walk constants for {n} sigmas: {time.perf_counter() - t0:.2f}s")
+    coarse = [spaced and spaced_call(sv[j + 1], shape[2], shape[3]) for j in range(n)]
+    sp = Spaced(w, Cw, shape) if any(coarse) else None
+    torch.cuda.synchronize(); log(f"walk constants for {n} sigmas: {time.perf_counter() - t0:.2f}s"
+                                  + (f"; {sum(coarse)} calls on {sp.tokens} of {shape[1] * (shape[2] // 2) * (shape[3] // 2)} video tokens" if sp else ""))
     xv, xa = noise_v.float() * sv[0], noise_a.float() * sa[0]
     t0 = time.perf_counter()
     for j in range(n):
-        mv, ma = call(w, Cw, j, xv.to(torch.bfloat16), xa.to(torch.bfloat16), text, attention=attention)
+        if coarse[j]:
+            mv, ma = sp.velocity(w, j, sv[j], xv, xa, text, attention)
+        else:
+            mv, ma = call(w, Cw, j, xv.to(torch.bfloat16), xa.to(torch.bfloat16), text, attention=attention)
         xv = xv + (sv[j + 1] - sv[j]) * mv.float()
         xa = xa + (sa[j + 1] - sa[j]) * ma.float()
         if step_cb is not None:

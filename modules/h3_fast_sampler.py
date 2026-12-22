@@ -78,7 +78,7 @@ class H3FastSampler:
             text = hf.refine_text(states[0], path)
             w = _weights(path)
             xv, xa = hf.walk(w, text, noise_v.cuda(), noise_a.cuda(), sig, log=lambda s: print("[h3fast]", s), step_cb=step,
-                             attention=hf.ATTENTION[attention])
+                             attention=hf.ATTENTION[attention], spaced=True)
             del text
         out = comfy.nested_tensor.NestedTensor((xv.to(mm.intermediate_device()), xa.to(mm.intermediate_device())))
         del xv, xa
