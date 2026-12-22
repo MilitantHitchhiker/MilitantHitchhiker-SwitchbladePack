@@ -115,12 +115,28 @@ Detail-aware ODE sampler with EMA-stabilised cone shaping and late-step detail e
 - Output: `SAMPLER`
 - Category: `MilitantAI/Switchblade/Generation`
 
+#### H3 Fast Sampler (`H3FastSampler`)
+Walks MiniMax H3 text-to-video+audio with the pack's own forward of the pruned int8-convrot checkpoint. It loads the diffusion weights itself, so it takes no `MODEL` input, and returns the latent for H3's video and audio VAEs.
+
+- Inputs: `unet_name` (the pruned int8-convrot H3 checkpoint in `models/diffusion_models`), `positive` (H3 text conditioning), `latent` (from `Empty MiniMax H3 AV Latent`), `noise_seed`, `schedule`, `steps`, `attention` (`int8`, `bf16`), `keep_loaded`; optional `sigmas`
+- Schedules:
+  - `octaves` (default): one evaluation per doubling of the odds `(1 - sigma) / sigma`, run to sigma 0. 10 evaluations at 864x480, 12 at 2560x1440.
+  - `steps`: H3's own schedule with the given number of steps.
+  - `levels`: one evaluation per level of the token grid, stopping at sigma 0.8.
+- Output: `LATENT`
+- Needs: an NVIDIA card with room for the 18 GB of weights, and Comfy Kitchen's CUDA backend (ships with ComfyUI)
+- Limits: text-to-video only (no keyframes or references yet)
+- Category: `MilitantAI/Switchblade/Generation`
+
+The `octaves` schedule follows *Time as Measure, Not Ontology* (https://doi.org/10.5281/zenodo.21856533): sigma and the step index only order the evaluations, so the evaluations are placed on the content's own clock.
+
 ### Typical Wiring Examples
 
 - Use `GOD Scheduler (Advanced)` or `ARC Scheduler` → connect to `KSampler (Advanced)` `sigmas` input.
 - Use `GOD Sampler (Advanced)` or `GOD Sampler (Advanced) Ext.` → connect to `SamplerCustom` `sampler` input.
 - Use `ODE EMA Sampler` → connect to `SamplerCustom` `sampler` input.
 - Use `Flux Quant Node` and `Model Analyser` → connect their `model` input to your loaded model.
+- Use `H3 Fast Sampler` with H3's text conditioning and `Empty MiniMax H3 AV Latent` → decode its `LATENT` with H3's video and audio VAEs.
 - Use `Text Appender` and `Prompt Generator (Dictionary)` for pre/post text tasks in your workflow.
 
 ## Contributing
