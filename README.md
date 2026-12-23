@@ -1,8 +1,8 @@
-# Militant Hitchhiker's Switchblade Pack (v1.6.1)
+# Militant Hitchhiker's Switchblade Pack (v1.6.2)
 
 Militant Hitchhiker's Switchblade Pack is a set of multi-function custom nodes for ComfyUI, covering text processing, prompt enhancement, model analysis/quantisation, and advanced scheduling/sampling.
 
-This release reflects Switchblade v1.6.1 (as initialised in the loader). It adds the H3 Fast Sampler and H3 Fast Decode nodes for MiniMax H3 video, alongside the nodes for GOD/ARC/ODE EMA, Flux quant, and a Groq-powered prompt enhancer.
+This release reflects Switchblade v1.6.2 (as initialised in the loader). It adds the H3 Fast Sampler and H3 Fast Decode nodes for MiniMax H3 video, alongside the nodes for GOD/ARC/ODE EMA, Flux quant, and a Groq-powered prompt enhancer.
 
 ## Installation
 
@@ -158,6 +158,10 @@ Decodes H3's video latent with H3's own video VAE, combining the decoder's tiles
 Contributions are welcome! Please open an issue or PR on the [GitHub repository](https://github.com/MilitantHitchhiker/MilitantHitchhiker-SwitchbladePack).
 
 ## Changelog
+
+v1.6.2
+- H3 Fast Sampler: the weights stay in the checkpoint file and are read onto the card ahead of the walk, so a generation no longer waits for them to load, and clips too large to fit beside them (1344x768 on a 24 GB card) now run
+- H3 Fast Sampler: every evaluation runs on every video token; the first ones no longer run on every second token, which marked the picture at 1344x768
 
 v1.6.1
 - Groq API Prompt Enhancer: no longer installs `groq` at import (it is in `requirements.txt`), and lists Groq's current models in place of the three retired ones
