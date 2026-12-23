@@ -1,15 +1,21 @@
 import json
 import os
-import subprocess
-import sys
+import re
 import stat
 
 try:
     from groq import Groq, APITimeoutError, APIConnectionError
-except ImportError:
-    print("Installing groq library...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "groq"])
-    from groq import Groq, APITimeoutError, APIConnectionError
+except ImportError as e:  # the pack's loader logs this and skips the node; nothing is installed from here
+    raise ImportError("Groq API Prompt Enhancer needs the groq package: pip install -r requirements.txt") from e
+
+# Groq's current chat models, each with the request option that keeps its reasoning out of the answer.
+# The three this node listed before (gemma2-9b-it, llama-3.1-8b-instant, llama-3.3-70b-versatile) are on
+# Groq's deprecations page as shut down.
+MODELS = {
+    "openai/gpt-oss-20b": {"reasoning_effort": "low"},
+    "openai/gpt-oss-120b": {"reasoning_effort": "low"},
+    "qwen/qwen3.8-27b": {"reasoning_effort": "none"},
+}
 
 class GroqAPIPromptEnhancer:
     def __init__(self):
@@ -40,7 +46,7 @@ class GroqAPIPromptEnhancer:
     def INPUT_TYPES(s):
         return {
             "required": {
-                "model": (["gemma2-9b-it", "llama-3.1-8b-instant", "llama-3.3-70b-versatile"],),
+                "model": (list(MODELS),),
                 "text": ("STRING", {"multiline": True}),
             },
             "optional": {
@@ -67,17 +73,34 @@ class GroqAPIPromptEnhancer:
             messages.append({"role": "system", "content": system_prompt_to_use})
         messages.append({"role": "user", "content": text})
 
-        try:
-            completion = client.chat.completions.create(
+        def ask(options):
+            # these models reason before they answer and the reasoning shares the token budget, so it is 2048, not 1024;
+            # extra_body carries the newer request fields whatever the installed groq package's version
+            return client.chat.completions.create(
                 model=model,
                 messages=messages,
                 temperature=0.5,
-                max_tokens=1024,
                 top_p=1,
                 stop=None,
-                stream=False
+                stream=False,
+                extra_body={"max_completion_tokens": 2048, **options}
             )
-            return (completion.choices[0].message.content,)
+
+        try:
+            options = MODELS.get(model, {})
+            try:
+                completion = ask(options)
+            except Exception as e:
+                # an option the model no longer takes comes back as a 400: ask once more without it
+                if not options or getattr(e, "status_code", None) != 400:
+                    raise
+                completion = ask({})
+            text = completion.choices[0].message.content or ""
+            if "<think>" in text:  # reasoning left in the answer is not part of the prompt
+                text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.DOTALL).strip()
+            if not text.strip():
+                return ("Groq API Error: the model returned no text",)
+            return (text,)
 
         except APITimeoutError as e:
             return (f"Groq API Timeout Error: {e}",)

@@ -15,7 +15,7 @@ This release reflects Switchblade v1.6 (as initialised in the loader). It adds t
 4. Restart ComfyUI.
 
 Notes
-- The Groq node will auto-install the `groq` Python package on first run if missing.
+- The Groq node needs the `groq` Python package (0.13.0 or newer), listed in `requirements.txt`. ComfyUI Manager installs it; after a manual clone run `pip install -r requirements.txt` with ComfyUI's Python. Without it the pack still loads and only that node is skipped.
 - Loaded modules are defined in `__init__.py` and a `nodes.log` file is written at startup for quick discovery.
 
 ## Configuration (Groq)
@@ -56,7 +56,7 @@ Tip: Use `;` as the default item delimiter inside your `.txt` dictionaries.
 #### Groq API Prompt Enhancer (`GroqAPIPromptEnhancer`)
 Send text to Groq chat models to enhance prompts.
 
-- Models: `gemma2-9b-it`, `llama-3.1-8b-instant`, `llama-3.3-70b-versatile`
+- Models: `openai/gpt-oss-20b`, `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`
 - Inputs: `model`, `text`, optional `override_system_prompt`
 - Output: `STRING` (enhanced text)
 - Config file: `modules/groq_config.json`
