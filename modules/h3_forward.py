@@ -415,7 +415,7 @@ def refine_text(states, path, device="cuda"):
 # clip out (those `spaced_call` puts on every second token) still read every key: with them on the window too, a 10 s clip
 # drifted and grew a second boat by 8 s; with them reading the whole clip it kept the layout of the every-key clip at every
 # time looked at. 864x480, own-clock walk, 4090: 10 s 37.7 s against 43.5 s with every key; 15 s
-# 59.2 s and 30 s 125.6 s, where every key in one launch no longer fits beside the weights.
+# 59.2 s and 30 s 125.6 s; every key at 15 s, a group of cells at a time, did not fit beside the weights.
 CELL = 5                         # H3's own time cell: 5 latent frames = 17 frames
 AUDIO_STEPS = 17 * 40.0 / 24.0   # audio latent steps in one cell (40 a second)
 REACH = 3                        # a cell reads at least 3 cells either side of itself: 7 cells = 119 frames, the shortest clip H3 is trained on
