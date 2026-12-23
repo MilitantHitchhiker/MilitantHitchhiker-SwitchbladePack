@@ -132,13 +132,25 @@ Walks MiniMax H3 text-to-video+audio with the pack's own forward of the pruned i
 
 The `octaves` schedule follows *Time as Measure, Not Ontology* (https://doi.org/10.5281/zenodo.21856533): sigma and the step index only order the evaluations, so the evaluations are placed on the content's own clock.
 
+#### H3 Fast Decode (`H3FastDecode`)
+Decodes H3's video latent with H3's own video VAE, combining the decoder's tiles inside each block instead of at the pixels.
+
+- What ComfyUI's `VAE Decode` does with this VAE: it cuts the latent into overlapping tiles (16 x 16 tokens, over chunks of 7 latent frames), runs all 36 blocks of the decoder on every tile on its own, and cross-fades the finished pixels across the overlaps. Every token goes through every block once for each tile that holds it: 3.3 times at 864x480.
+- What this node does: the same tiles, the same global rows and the same cross-fade weights, with the cross-fade applied to each block's attention output. Attention is the only step that depends on which tile a token is in, so the matrices before and after it (nine tenths of a block) run once per token.
+- Inputs: `samples` (H3's video latent, or the `H3 Fast Sampler`'s output, whose video part is decoded), `vae` (H3's video VAE, `minimax_h3_video_vae_int8_convrot`)
+- Output: `IMAGE`
+- Speed: at 864x480 on a 4090, a 10 s clip in 4.2 to 6.2 s where `VAE Decode` took 6.7 to 8.7 s in the same process (two runs).
+- The picture is close to `VAE Decode`'s, not identical (0.72 of 255 a pixel on average on that clip).
+- A still, another VAE, or a clip whose stream does not fit on the card goes to ComfyUI's own decode.
+- Category: `MilitantAI/Switchblade/Generation`
+
 ### Typical Wiring Examples
 
 - Use `GOD Scheduler (Advanced)` or `ARC Scheduler` → connect to `KSampler (Advanced)` `sigmas` input.
 - Use `GOD Sampler (Advanced)` or `GOD Sampler (Advanced) Ext.` → connect to `SamplerCustom` `sampler` input.
 - Use `ODE EMA Sampler` → connect to `SamplerCustom` `sampler` input.
 - Use `Flux Quant Node` and `Model Analyser` → connect their `model` input to your loaded model.
-- Use `H3 Fast Sampler` with H3's text conditioning and `Empty MiniMax H3 AV Latent` → decode its `LATENT` with H3's video and audio VAEs.
+- Use `H3 Fast Sampler` with H3's text conditioning and `Empty MiniMax H3 AV Latent` → decode its `LATENT` with H3's video and audio VAEs (`H3 Fast Decode` for the video).
 - Use `Text Appender` and `Prompt Generator (Dictionary)` for pre/post text tasks in your workflow.
 
 ## Contributing

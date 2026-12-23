@@ -41,6 +41,7 @@ NODE_MODULES = [
     "god_sampler_ext",
     "ODE_EMA_sampler",
     "h3_fast_sampler",
+    "h3_fast_decode",
 ]
 
 def load_nodes(module_name: str) -> None:
