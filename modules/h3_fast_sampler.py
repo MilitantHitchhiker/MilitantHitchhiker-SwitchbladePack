@@ -3,10 +3,14 @@ Takes the H3 text conditioning and an Empty MiniMax H3 AV Latent; returns the la
 It loads the diffusion weights itself (ComfyUI's copy of the model is never loaded), so no MODEL input."""
 import torch
 import comfy.model_management as mm
-import comfy.nested_tensor
 import comfy.utils
 import folder_paths
-import h3_forward as hf
+
+try:   # the pack's loader skips a module only on ImportError, so whatever H3 lacks on this machine has to arrive as one
+    import comfy.nested_tensor
+    import h3_forward as hf
+except Exception as e:
+    raise ImportError(f"H3 Fast Sampler needs a ComfyUI with MiniMax H3 and Comfy Kitchen's CUDA backend ({type(e).__name__}: {e})") from e
 
 _CACHE = {}
 
