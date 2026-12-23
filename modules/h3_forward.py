@@ -4,11 +4,15 @@ Everything that does not depend on the call (positions, rotary table, modulation
 function of shape and sigma alone and is built once; the per-call work is the 50 blocks.
 Linears run in the weights' own format (int8, convrot groups of 256) through comfy_kitchen's GEMM.
 """
+import json
 import math
+import queue
+import struct
+import subprocess
+import threading
 import time
 import torch
 import torch.nn.functional as F
-from safetensors import safe_open
 import comfy_kitchen as ck
 from comfy_kitchen.backends.cuda import dequantize_int8_convrot_weight_dtype as _deq
 
@@ -25,17 +29,338 @@ def time_shift_sigma(sigma, from_shift, to_shift):
     return to_shift * base / (1.0 + (to_shift - 1.0) * base)
 
 
+# ---------------------------------------------------------------- the weights stay in their file
+_DTYPE = {"I8": torch.int8, "U8": torch.uint8, "I16": torch.int16, "I32": torch.int32, "I64": torch.int64,
+          "F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32, "F64": torch.float64}
+READERS = 3                 # threads reading the file onto the card
+SLACK = 2.1                 # at its peak the walk has `working_bytes` in use, and ComfyUI's allocator (cudaMallocAsync) holds SLACK x that less 0.9 GiB:
+RESERVE = 13 * 2 ** 26      # 2.8 GiB held for 1.8 in use at 864x480, 6.7 for 3.6 at 1344x768. RESERVE is that -0.9, and 1.7 GiB of the card left free:
+                            # under Windows the walk slows once all programs together hold about 22.8 of a 4090's 24 GiB (its memory starts
+                            # moving out to system memory; brim-full, a 5 s clip takes 57 s for 18), and other programs' share moves while it runs
+
+
+def card_free(device):
+    """Bytes of the card that no program holds. Under Windows PyTorch's own figure leaves out what other programs hold (it
+    reads the same with 1 GiB or 2.4 GiB of them on the card), so the driver's count is asked first."""
+    free, total = torch.cuda.mem_get_info(device)
+    try:
+        return min(free, total - torch.cuda.device_memory_used(device))          # NVML, where its Python module is installed
+    except Exception:
+        pass
+    try:
+        i = device.index if device.index is not None else torch.cuda.current_device()
+        out = subprocess.run(["nvidia-smi", "-i", str(i), "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        return min(free, total - int(out.strip().splitlines()[0]) * 2 ** 20)
+    except Exception:
+        return free
+
+
+def file_index(path):
+    """a safetensors file's index: name -> (dtype, shape, first byte, bytes)"""
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        head = json.loads(f.read(n))
+    return {k: (_DTYPE[v["dtype"]], tuple(v["shape"]), 8 + n + v["data_offsets"][0], v["data_offsets"][1] - v["data_offsets"][0])
+            for k, v in head.items() if k != "__metadata__"}
+
+
+_LOADING = {}
+
+
+def _loading_stream(device):
+    """The one stream every read copies on. The card's memory is pooled by stream: a tensor made under this one never takes
+    memory the walk has just freed, which work the walk queued may still be reading or writing."""
+    key = str(device)
+    if key not in _LOADING:
+        _LOADING[key] = torch.cuda.Stream(device)
+    return _LOADING[key]
+
+
+class _Readers:
+    """Threads that read tensors out of the file into page-locked memory and copy them to the card on the loading stream,
+    so the reading overlaps whatever the walk is running on the card.
+    put(name, begun, done): begun(name) is asked just before the read and answers False (skip it), True (into a new tensor)
+    or the tensor to write into; then done(name, tensor | error | None)."""
+    def __init__(self, path, index, device, count=READERS):
+        self.path, self.index, self.device = path, index, device
+        self.stream, self.used_on = _loading_stream(device), torch.cuda.default_stream(device)
+        self.largest = max(v[3] for v in index.values())
+        self.jobs = queue.SimpleQueue()
+        self.threads = [threading.Thread(target=self._run, daemon=True) for _ in range(count)]
+        for t in self.threads:
+            t.start()
+
+    def put(self, key, begun, done):
+        self.jobs.put((key, begun, done))
+
+    def close(self):
+        for _ in self.threads:
+            self.jobs.put(None)
+
+    def _run(self):
+        buf = view = f = None
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                break
+            key, begun, done = job
+            out = None
+            try:
+                into = begun(key)
+                if into is not False:
+                    if buf is None:
+                        buf = torch.empty(self.largest, dtype=torch.uint8, pin_memory=True)
+                        view = memoryview(buf.numpy())
+                        f = open(self.path, "rb", buffering=0)
+                    dtype, shape, start, size = self.index[key]
+                    f.seek(start)
+                    got = 0
+                    while got < size:
+                        r = f.readinto(view[got:size])
+                        if not r:
+                            raise EOFError(f"{self.path} ends inside {key}")
+                        got += r
+                    with torch.cuda.stream(self.stream):
+                        out = torch.empty(shape, dtype=dtype, device=self.device) if into is True else into
+                        out.copy_(buf[:size].view(dtype).view(shape), non_blocking=True)
+                    if into is True:
+                        out.record_stream(self.used_on)                         # the walk reads it there: once freed, its memory waits for that work
+                    self.stream.synchronize()                                   # the buffer is free again and the tensor whole
+            except BaseException as e:
+                out = e
+            done(key, out)
+            del out, job, begun, done
+        if f is not None:
+            f.close()
+        del buf, view
+        if hasattr(torch._C, "_host_emptyCache"):
+            torch._C._host_emptyCache()                                         # the page-locked buffer goes back to the system
+
+
+def read_tensors(path, want, device="cuda"):
+    """the file's tensors whose names `want` accepts, read straight to the card"""
+    index = {k: v for k, v in file_index(path).items() if want(k)}
+    out, cv = {}, threading.Condition()
+
+    def done(key, got):
+        with cv:
+            out[key] = got
+            cv.notify_all()
+
+    readers = _Readers(path, index, device)
+    for k in index:
+        readers.put(k, lambda key: True, done)
+    with cv:
+        while len(out) < len(index):
+            cv.wait()
+    readers.close()
+    for v in out.values():
+        if isinstance(v, BaseException):
+            raise v
+    return out
+
+
+def _block_of(key):
+    return int(key[7:key.index(".", 7)])
+
+
+FILE, READING, CARD, LEAVING = range(4)   # a block's weights: in the file, on their way to the card, on it, on their way but no longer wanted
+
+
 class Weights:
+    """H3's weights, left in their file. A block's tensors go to the card when the walk is about to reach the block, read by
+    threads that run ahead of it, so no call waits for 18 GB to be copied first. As many blocks as fit beside the walk's own
+    working memory (`settle`) then stay on the card. On a clip too large for all 50, the rest pass through the card on every
+    call, each read while the block before it runs, into the tensors of the one the walk has left: every block has the same
+    shapes, so nothing is allocated or freed during the walk."""
     def __init__(self, path, device="cuda"):
+        self.path, self.device = path, torch.device(device)
+        self.index = {k: v for k, v in file_index(path).items()
+                      if not k.endswith("comfy_quant") and not k.startswith(("token_refiner.", "condition_proj."))}
+        self.blocks = [[] for _ in range(LAYERS)]
+        for k in self.index:
+            if k.startswith("blocks."):
+                self.blocks[_block_of(k)].append(k)
+        self.block_bytes = max(sum(self.index[k][3] for k in b) for b in self.blocks)
         self.t = {}
-        with safe_open(path, "pt", device=device) as f:
-            for k in f.keys():
-                if k.endswith("comfy_quant") or k.startswith(("token_refiner.", "condition_proj.")):
-                    continue
-                self.t[k] = f.get_tensor(k)
+        self.cv = threading.Condition()
+        self.state = [FILE] * LAYERS
+        self.left = [0] * LAYERS             # per block: reads asked for and not yet answered
+        self.keep, self.cur, self.error, self.readers = LAYERS, -1, None, None
+        self.flying, self.closed = 0, False  # bytes a reader has taken on the card for a tensor not yet handed over
+        self.spare, self.fresh = {}, set()   # (dtype, shape) -> tensors of blocks the walk has left; reads now filling a new tensor
+        rest = [k for k in self.index if not k.startswith("blocks.")]   # tables, patch and output projections: a few MB
+        self.pending = len(rest)
+        with self.cv:
+            for k in rest:
+                self._put(k)
+            while self.pending and self.error is None:
+                self.cv.wait()
+            self._check()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self):
+        """off the card, and nothing more is read"""
+        with self.cv:
+            self.closed = True
+            self.t.clear()
+            self.spare.clear()
+            if self.readers is not None:
+                self.readers.close()
+                self.readers = None
+            self.cv.notify_all()
 
     def __getitem__(self, k):
-        return self.t[k]
+        if self.keep < LAYERS and k.startswith("blocks."):                  # some blocks pass through: follow the walk
+            i = _block_of(k)
+            if i != self.cur:
+                self.cur = i
+                if i > self.keep or i == 0:                                  # a block that passed through is about to be dropped: the card first finishes the work
+                    torch.cuda.current_stream(self.device).synchronize()    # queued on it, so its memory is free for the next one's weights
+                with self.cv:
+                    self._turn(i)
+        t = self.t.get(k)
+        return t if t is not None else self._wait(k)
+
+    def ahead(self):
+        """start reading the blocks that stay on the card, before anything asks for them"""
+        with self.cv:
+            for i in range(self.keep):
+                self._ask(i)
+
+    def settle(self, working):
+        """`working`: the bytes of the card the walk needs for itself. Returns how many blocks stay on the card."""
+        with self.cv:
+            held = self.flying + sum(self.index[k][3] for k in self.t)
+            room = card_free(self.device) + torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device) + held
+            fit = int((room - SLACK * working - RESERVE) // self.block_bytes)
+            self.keep = LAYERS if fit >= LAYERS else max(0, fit - 2)        # of the blocks that pass through, two are on the card at a time: the one in use and the next
+            if self.keep < LAYERS:
+                torch.cuda.synchronize(self.device)
+                for i in range(self.keep, LAYERS):
+                    self._drop(i)
+                self.spare.clear()                                          # all but the two that pass go back to the card, for the walk to take
+                torch.cuda.empty_cache()
+            for i in range(self.keep):
+                self._ask(i)
+            self.cur = -1
+        return self.keep
+
+    # ---- below: with self.cv held
+    def _check(self):
+        if self.error is not None:
+            raise RuntimeError(f"reading {self.path}: {self.error!r}") from self.error
+        if self.closed:
+            raise RuntimeError("these weights were closed")
+
+    def _put(self, key):
+        if self.readers is None:
+            self.readers = _Readers(self.path, self.index, self.device)
+        self.readers.put(key, self._begun, self._arrived)
+
+    def _ask(self, i):
+        if self.state[i] == FILE:
+            self.state[i], self.left[i] = READING, len(self.blocks[i])
+            for k in self.blocks[i]:
+                self._put(k)
+        elif self.state[i] == LEAVING:                                       # wanted again: what was skipped is asked for when its reads have answered
+            self.state[i] = READING
+
+    def _spare(self, key, t):
+        self.spare.setdefault(self.index[key][:2], []).append(t)
+
+    def _drop(self, i):
+        """Only once the card has finished the work queued on block i: its tensors are the next block's to be written into."""
+        if self.state[i] in (CARD, READING):
+            for k in self.blocks[i]:
+                t = self.t.pop(k, None)
+                if t is not None:
+                    self._spare(k, t)
+            self.state[i] = FILE if self.state[i] == CARD else LEAVING
+
+    def _turn(self, i):
+        """the walk is on block i: of the blocks that pass through, only i and the next one it will reach are on the card"""
+        nxt = max(i + 1, self.keep)
+        if nxt >= LAYERS:
+            nxt = self.keep
+        want = [i, nxt] if i >= self.keep else [nxt]
+        for j in range(self.keep, LAYERS):
+            if j not in want:
+                self._drop(j)
+        for j in want:
+            self._ask(j)
+
+    def _wait(self, k):
+        with self.cv:
+            self._check()
+            if k.startswith("blocks."):
+                i = _block_of(k)
+                if self.state[i] in (FILE, LEAVING):
+                    if i < self.keep:
+                        for j in range(self.keep):
+                            self._ask(j)
+                    else:
+                        self._turn(i)
+                while self.state[i] != CARD and self.error is None and not self.closed:
+                    self.cv.wait()
+                self._check()
+            return self.t[k]
+
+    def _begun(self, key):                   # on a reader's thread: is this read still wanted, and where does it go
+        with self.cv:
+            if self.closed or (key.startswith("blocks.") and self.state[_block_of(key)] == LEAVING):
+                return False
+            spares = self.spare.get(self.index[key][:2])
+            if spares:
+                return spares.pop()
+            self.flying += self.index[key][3]
+            self.fresh.add(key)
+            return True
+
+    def _arrived(self, key, got):            # on a reader's thread: a tensor, an error, or None for a read that was skipped
+        with self.cv:
+            if key in self.fresh:
+                self.fresh.discard(key)
+                self.flying -= self.index[key][3]
+            if isinstance(got, BaseException):
+                self.error = got
+            elif self.closed:
+                pass
+            elif not key.startswith("blocks."):
+                self.t[key] = got
+                self.pending -= 1
+            else:
+                i = _block_of(key)
+                if got is not None and self.state[i] == READING:
+                    self.t[key] = got
+                elif got is not None:                                        # read for a block no longer wanted: the tensor is a spare
+                    self._spare(key, got)
+                self.left[i] -= 1
+                if self.left[i] == 0:
+                    missing = [k for k in self.blocks[i] if k not in self.t]
+                    if self.state[i] == LEAVING:
+                        for k in self.blocks[i]:
+                            t = self.t.pop(k, None)
+                            if t is not None:
+                                self._spare(k, t)
+                        self.state[i] = FILE
+                    elif missing:                                            # dropped and wanted again while its reads were out
+                        self.left[i] = len(missing)
+                        for k in missing:
+                            self._put(k)
+                    else:
+                        self.state[i] = CARD
+                if self.keep == LAYERS and all(s == CARD for s in self.state) and self.readers is not None:
+                    self.readers.close()                                     # everything is on the card: the threads and their buffers go
+                    self.readers = None
+            self.cv.notify_all()
 
 
 def lin8(w, name, x, **kw):
@@ -247,6 +572,53 @@ ATTENTION = {"bf16": dense_attention, "int8": int8_attention}
 SEGS = ("text", "audio", "video")
 
 
+class _AtSigma:
+    def __init__(self, of, j):
+        self.of, self.j = of, j
+
+    def __getitem__(self, i):
+        return self.of.block(i)[self.j]
+
+
+class BlockConstants:
+    """[j][i]: block i's modulation at sigma j, folded into its GEMMs. A block's are resolved, for every sigma at once, the
+    first time the walk reaches the block, so the first call runs while the weights behind it are still on their way to the card."""
+    def __init__(self, w, per_sigma, rows):
+        self.w, self.per_sigma, self.rows, self.got = w, per_sigma, rows, [None] * LAYERS
+
+    def __getitem__(self, j):
+        return _AtSigma(self, j)
+
+    def block(self, i):
+        if self.got[i] is None:
+            self.got[i] = self.resolve(i)
+        return self.got[i]
+
+    def resolve(self, i):
+        w, rows, n = self.w, self.rows, len(self.per_sigma)
+        p = f"blocks.{i}."
+        mods = [block_mod(w, i, te) for te, _ in self.per_sigma]     # per sigma: 6 x [rows, H]
+        sh1 = torch.stack([mods[j][0][rows[j][k]] for j in range(n) for k in SEGS])
+        sh2 = torch.stack([mods[j][3][rows[j][k]] for j in range(n) for k in SEGS])
+        Wq = _deq(w[p + "attn.qkv_proj.weight"], w[p + "attn.qkv_proj.weight_scale"], 256, 0)
+        bq = (sh1 @ Wq.t()).to(torch.bfloat16); del Wq
+        W1 = _deq(w[p + "mlp.fc1.weight"], w[p + "mlp.fc1.weight_scale"], 256, 0)
+        b1 = (sh2 @ W1.t()).to(torch.bfloat16); del W1
+        n1, n2 = w[p + "norm1.weight"].float(), w[p + "norm2.weight"].float()
+        out = []
+        for j in range(n):
+            sh1_, sc1, g1, sh2_, sc2, g2 = mods[j]
+            d = {}
+            for s, k in enumerate(SEGS):
+                r = rows[j][k]
+                d[k] = dict(n1=(n1 * (1 + sc1[r])).to(torch.bfloat16).contiguous(),
+                            bq=bq[j * 3 + s].contiguous(), g1=g1[r].to(torch.bfloat16).contiguous(),
+                            n2=(n2 * (1 + sc2[r])).to(torch.bfloat16).contiguous(),
+                            b1=b1[j * 3 + s].contiguous(), g2=g2[r].to(torch.bfloat16).contiguous())
+            out.append(d)
+        return out
+
+
 def walk_constants(w, sigmas, shape):
     """Everything the walk fixes before any content exists, for every sigma at once.
     Per block and segment the modulation folds into the GEMMs:
@@ -260,27 +632,7 @@ def walk_constants(w, sigmas, shape):
     per_sigma = [time_rows(w, float(s)) for s in sigmas]
     rows = [{k: tr[k] * 3 + TAG[k] for k in SEGS} for _, tr in per_sigma]
     torch.backends.cuda.matmul.allow_tf32 = False
-    blocks = [[None] * LAYERS for _ in sigmas]
-    for i in range(LAYERS):
-        p = f"blocks.{i}."
-        mods = [block_mod(w, i, te) for te, _ in per_sigma]          # per sigma: 6 x [rows, H]
-        sh1 = torch.stack([mods[j][0][rows[j][k]] for j in range(len(sigmas)) for k in SEGS])
-        sh2 = torch.stack([mods[j][3][rows[j][k]] for j in range(len(sigmas)) for k in SEGS])
-        Wq = _deq(w[p + "attn.qkv_proj.weight"], w[p + "attn.qkv_proj.weight_scale"], 256, 0)
-        bq = (sh1 @ Wq.t()).to(torch.bfloat16); del Wq
-        W1 = _deq(w[p + "mlp.fc1.weight"], w[p + "mlp.fc1.weight_scale"], 256, 0)
-        b1 = (sh2 @ W1.t()).to(torch.bfloat16); del W1
-        n1, n2 = w[p + "norm1.weight"].float(), w[p + "norm2.weight"].float()
-        for j in range(len(sigmas)):
-            sh1_, sc1, g1, sh2_, sc2, g2 = mods[j]
-            d = {}
-            for s, k in enumerate(SEGS):
-                r = rows[j][k]
-                d[k] = dict(n1=(n1 * (1 + sc1[r])).to(torch.bfloat16).contiguous(),
-                            bq=bq[j * 3 + s].contiguous(), g1=g1[r].to(torch.bfloat16).contiguous(),
-                            n2=(n2 * (1 + sc2[r])).to(torch.bfloat16).contiguous(),
-                            b1=b1[j * 3 + s].contiguous(), g2=g2[r].to(torch.bfloat16).contiguous())
-            blocks[j][i] = d
+    blocks = BlockConstants(w, per_sigma, rows)
     finals = []
     for te, tr in per_sigma:
         fm = F.linear(te, w["final_layer.adaln_proj.linear.weight"].float(), w["final_layer.adaln_proj.linear.bias"].float())
@@ -387,11 +739,7 @@ def octave_sigmas(lh, lw):
 
 def refine_text(states, path, device="cuda"):
     """[L, 5120] text-encoder states -> [1, L, 5376]: condition_proj then the two refiner blocks (bf16, as stored)."""
-    t = {}
-    with safe_open(path, "pt", device=device) as f:
-        for k in f.keys():
-            if k.startswith(("token_refiner.", "condition_proj.")) and not k.endswith("comfy_quant"):
-                t[k] = f.get_tensor(k)
+    t = read_tensors(path, lambda k: k.startswith(("token_refiner.", "condition_proj.")) and not k.endswith("comfy_quant"), device)
     L = states.shape[0]
     x = F.linear(states.to(device, torch.bfloat16), t["condition_proj.weight"], t["condition_proj.bias"])
     for b in range(2):
@@ -412,10 +760,10 @@ def refine_text(states, path, device="cuda"):
 # Attention over the whole clip costs tokens x tokens, so a clip twice as long costs four times as much. Here the calls that
 # decide fine structure read a window of fixed width that slides along the clip, so their work is tokens x window: a second
 # of clip costs the same wherever it sits and the clip's length is the only thing that multiplies it. The calls that lay the
-# clip out (those `spaced_call` puts on every second token) still read every key: with them on the window too, a 10 s clip
+# clip out (those landing at odds 1/16 or less, `LAYOUT_ODDS`) still read every key: with them on the window too, a 10 s clip
 # drifted and grew a second boat by 8 s; with them reading the whole clip it kept the layout of the every-key clip at every
-# time looked at. 864x480, own-clock walk, 4090: 10 s 37.7 s against 43.5 s with every key; 15 s
-# 59.2 s and 30 s 125.6 s; every key at 15 s, a group of cells at a time, did not fit beside the weights.
+# time looked at. Those calls once ran on every second token in height and width as well. At 1344x768 that marked the picture
+# (pale streaks; a pale fan with only the calls at 1/32 or less thinned), so every call is on every token.
 CELL = 5                         # H3's own time cell: 5 latent frames = 17 frames
 AUDIO_STEPS = 17 * 40.0 / 24.0   # audio latent steps in one cell (40 a second)
 REACH = 3                        # a cell reads at least 3 cells either side of itself: 7 cells = 119 frames, the shortest clip H3 is trained on
@@ -445,6 +793,39 @@ def _bmm(a, b):
         return torch.bmm(a.float(), b.float())
 
 
+def window_plan(lt, slot, reach):
+    """(cells, hop, width) for a clip of lt latent frames whose whole cell is `slot` tokens"""
+    cells = (lt + CELL - 1) // CELL
+    if isinstance(reach, tuple):                                                 # (reach, hop): every key, a group of hop cells at a time
+        reach, hop = reach
+    else:
+        hop = max(1, round(math.sqrt(2 * reach * REQUANT / slot)))
+    return cells, hop, 2 * reach + hop
+
+
+ROW = 86 * 1024     # the plain call's own bytes on the card for each row (q|k|v, the attention's output and the kernel's int8 copies), on top of
+BASE = 2 ** 29      # the chunked GEMMs' buffers: peaks of 1.78 GiB at 15.6k rows and 3.60 at 37.9k
+FOLD = 5 * 2 ** 27  # a block's qkv then fc1 weights as f32, while its constants are resolved in the first call
+
+
+def working_bytes(shape, window=False, every_first=False):
+    """The card memory a walk of this shape has in use at its peak, weights aside: what `Weights.settle` makes room for.
+    shape = (L, lt, lh, lw, at). every_first: the walk opens with calls that read every key of a clip longer than the window.
+    The window's terms were set against the peaks seen at 864x480 (2.13 / 2.46 / 3.46 GiB here for 2.15 / 2.40 / 3.23 at
+    10 / 15 / 30 s), the every-key terms when those calls ran on a quarter of the tokens."""
+    L, lt, lh, lw, at = shape
+    n = (lh // 2) * (lw // 2)
+    N, tail, slot = lt * n, L + 2 * at, CELL * n
+    kv = 2 * HEADS * HD * 2                                                      # a key and its value, as a window holds them
+    cells, hop, width = window_plan(lt, slot, REACH)
+    if not window or cells <= width:
+        fine = first = BASE + (N + tail) * ROW
+    else:
+        fine = N * HIDDEN * 4 + (width * slot + tail) * (kv + 25 * 1024) + hop * slot * 70 * 1024 + slot * 45 * 1024
+        first = N * kv + N * (HIDDEN * 4 + 25 * 1024) + (6 * N // cells) * 70 * 1024   # every key and value, the stream, a launch
+    return max(fine, (first if every_first else fine) + FOLD)
+
+
 class Window:
     """One layout's cells and groups, their rotary rows, and the block that runs over them.
     Queries go to the kernel a group of `hop` cells at a time against one window of 2 reach + hop cells, so every cell has
@@ -456,15 +837,10 @@ class Window:
         at = (a1 - a0) // 2
         vb, ve = seg["video"]
         n = (ve - vb) // lt
-        cells = (lt + CELL - 1) // CELL
-        self.L, self.at, self.n, self.lt, self.cells, self.reach = L, at, n, lt, cells, reach
         self.slot = CELL * n                                                     # tokens of a whole cell's video
-        if isinstance(reach, tuple):                                             # (reach, hop): every key, a group of hop cells at a time
-            reach, self.hop = reach
-        else:
-            self.hop = max(1, round(math.sqrt(2 * reach * REQUANT / self.slot)))
-        self.reach = reach
-        self.width = 2 * reach + self.hop
+        cells, self.hop, self.width = window_plan(lt, self.slot, reach)
+        self.L, self.at, self.n, self.lt, self.cells = L, at, n, lt, cells
+        self.reach = reach[0] if isinstance(reach, tuple) else reach
         self.whole = cells <= self.width                                         # nothing lies outside the window: the plain call is the same work
         self.frames = [(CELL * c, min(CELL * c + CELL, lt)) for c in range(cells)]
         self.audio = [(min(at, math.ceil(c * AUDIO_STEPS)), at if c == cells - 1 else min(at, math.ceil((c + 1) * AUDIO_STEPS))) for c in range(cells)]
@@ -627,95 +1003,37 @@ def call_windowed(w, Cw, j, video_x, audio_x, context, kernel, reach):
     return -v.to(video_x.dtype), -a.to(audio_x.dtype)
 
 
-SPACED_ODDS = 1.0 / 16.0   # a call landing at odds (1 - sigma) / sigma no finer than this decides nothing under 4 tokens across
+LAYOUT_ODDS = 1.0 / 16.0   # a call landing at odds (1 - sigma) / sigma no finer than this lays the clip out: on a clip longer than
+                           # the window it reads every key
 
 
-def _every_second(n):
-    """every second position of n, both ends kept, so nothing is ever extrapolated"""
-    return list(range(n)) if n <= 2 else sorted(set(range(0, n, 2)) | {n - 1})
-
-
-def _lin_matrix(known, allp, device):
-    """[len(allp), len(known)]: each position as the linear mix of the two known positions around it (a known one maps to itself)"""
-    known, allp = torch.as_tensor(known, dtype=torch.float64), torch.as_tensor(allp, dtype=torch.float64)
-    hi = torch.searchsorted(known, allp.contiguous()).clamp(1, len(known) - 1)
-    lo = hi - 1
-    wgt = ((allp - known[lo]) / (known[hi] - known[lo])).clamp(0, 1)
-    m = torch.zeros(len(allp), len(known), dtype=torch.float64)
-    r = torch.arange(len(allp))
-    m[r, lo] = 1 - wgt
-    m[r, hi] += wgt
-    return m.float().to(device)
-
-
-class Spaced:
-    """A coarse call's tokens: every second video token in height and width, at its true position, every frame, with all
-    of the text and audio. A skipped token keeps its own noise and state; its estimate of the clip is the linear
-    interpolation, at true positions, of the evaluated tokens' estimates:
-        g = x - sigma * velocity on the evaluated tokens,   g_all = interpolate(g),   velocity_all = (x - g_all) / sigma.
-    Nothing is pooled and no noise is copied. Every second latent frame as well, or every fourth token, leaves a grey
-    haze over the clip, so the spacing is 2 in height and width and no more."""
-    def __init__(self, w, Cw, shape):
-        L, lt, lh, lw, at = shape
-        nh, nw = lh // 2, lw // 2
-        dev = Cw["table"].device
-        pos, seg = layout(L, lt, lh, lw, at)
-        base = seg["video"][0]
-        sh, sw = _every_second(nh), _every_second(nw)
-        rows = torch.tensor([base + t * nh * nw + h * nw + x for t in range(lt) for h in sh for x in sw])
-        table = rotary(torch.cat([pos[:base], pos[rows]]), w["rope.inv_freq"].float(), dev)
-        self.Cw = dict(seg={"text": seg["text"], "audio": seg["audio"], "video": (base, base + len(rows))}, table=table,
-                       blocks=Cw["blocks"], finals=Cw["finals"])
-        ph, pw = [2 * i + d for i in sh for d in (0, 1)], [2 * i + d for i in sw for d in (0, 1)]
-        self.ih, self.iw = torch.tensor(ph, device=dev), torch.tensor(pw, device=dev)
-        self.mh, self.mw = _lin_matrix(ph, range(lh), dev), _lin_matrix(pw, range(lw), dev)
-        self.tokens = len(rows)
-
-    def velocity(self, w, j, sigma, xv, xa, text, attention, kernel=None):
-        sub = xv.index_select(3, self.ih).index_select(4, self.iw)
-        if kernel is None:
-            mv, ma = call(w, self.Cw, j, sub.to(torch.bfloat16), xa.to(torch.bfloat16), text, attention=attention)
-        else:                                                                    # a long clip: every key, a group of cells at a time
-            mv, ma = call_windowed(w, self.Cw, j, sub.to(torch.bfloat16), xa.to(torch.bfloat16), text, kernel, EVERY)
-        g = torch.einsum("bcthw,Hh,Ww->bctHW", sub - sigma * mv.float(), self.mh, self.mw)
-        return (xv - g) / sigma, ma
-
-
-def spaced_call(landing_sigma, lh, lw):
-    """True when the call that lands on this sigma decides only structure 4 tokens across or coarser (and the grid has them)."""
-    return landing_sigma > 0 and (1.0 - landing_sigma) / landing_sigma <= SPACED_ODDS * (1 + 1e-9) and min(lh // 2, lw // 2) >= 4
-
-
-def walk(w, text, noise_v, noise_a, sigmas, log=print, step_cb=None, attention=None, spaced=False, window=False):
+def walk(w, text, noise_v, noise_a, sigmas, log=print, step_cb=None, attention=None, window=False):
     """Each stream walks on its own sigma (audio's is the video's, shifted 12 -> 3), first order:
-    x' = x + (sigma' - sigma) * velocity. Latents stay f32 between calls, in the streams' own units.
-    spaced: the calls that decide only coarse structure (`spaced_call`) run on every second token (`Spaced`); 864x480 on the
-    own-clock schedule: the first 4 of 10 calls on 4,144 of 14,985 video tokens, 0.8 s a call against 2.4-3.5 s.
-    window: where the clip is longer than the window (9 cells = 153 frames at 864x480), the calls after the coarse ones read
-    a window of fixed width (`Window`) and the coarse ones read every key a group of cells at a time. A clip the window covers
-    runs as before."""
+    x' = x + (sigma' - sigma) * velocity. Latents stay f32 between calls, in the streams' own units. Every call is on
+    every token.
+    window: where the clip is longer than the window (9 cells = 153 frames at 864x480), the calls after the ones that lay the
+    clip out (`LAYOUT_ODDS`) read a window of fixed width (`Window`), and those read every key a group of cells at a time. A
+    clip the window covers runs as the plain call."""
     sv = [float(s) for s in sigmas]
     sa = [float(time_shift_sigma(torch.tensor(s, dtype=torch.float64), SHIFT_V, SHIFT_A)) if s > 0 else 0.0 for s in sv]
     n = sum(1 for s in sv[:-1] if s > 0)
     shape = (text.shape[1],) + tuple(noise_v.shape[2:]) + (noise_a.shape[-1],)
     t0 = time.perf_counter()
+    early = [sv[j + 1] > 0 and (1.0 - sv[j + 1]) / sv[j + 1] <= LAYOUT_ODDS * (1 + 1e-9) for j in range(n)]   # the calls that lay the clip out
+    kept = w.settle(working_bytes(shape, window, early[0])) if hasattr(w, "settle") else LAYERS
+    if kept < LAYERS:
+        log(f"{LAYERS - kept} of the {LAYERS} blocks' weights pass through the card on every call; the clip needs the room")
     Cw = walk_constants(w, sv[:n], shape)
-    coarse = [spaced and spaced_call(sv[j + 1], shape[2], shape[3]) for j in range(n)]
-    sp = Spaced(w, Cw, shape) if any(coarse) else None
-    early = [sv[j + 1] > 0 and (1.0 - sv[j + 1]) / sv[j + 1] <= SPACED_ODDS * (1 + 1e-9) for j in range(n)]   # the calls that lay the clip out
     kernel = KERNEL.get(attention or dense_attention) if window else None
     if kernel is not None:
         win = Cw[("window", REACH)] = Window(Cw["seg"], shape[1], Cw["table"], REACH)
         kernel = None if win.whole else kernel
-    torch.cuda.synchronize(); log(f"walk constants for {n} sigmas: {time.perf_counter() - t0:.2f}s"
-                                  + (f"; {sum(coarse)} calls on {sp.tokens} of {shape[1] * (shape[2] // 2) * (shape[3] // 2)} video tokens" if sp else "")
-                                  + (f"; {n - sum(early)} calls through a window of {win.width} of the clip's {win.cells} cells" if kernel else ""))
+    torch.cuda.synchronize(); log(f"walk laid out for {n} sigmas: {time.perf_counter() - t0:.2f}s"
+                                  + (f"; {sum(early)} calls read every key, {n - sum(early)} a window of {win.width} of the clip's {win.cells} cells" if kernel else ""))
     xv, xa = noise_v.float() * sv[0], noise_a.float() * sa[0]
     t0 = time.perf_counter()
     for j in range(n):
-        if coarse[j]:
-            mv, ma = sp.velocity(w, j, sv[j], xv, xa, text, attention, kernel)
-        elif kernel is not None:
+        if kernel is not None:
             mv, ma = call_windowed(w, Cw, j, xv.to(torch.bfloat16), xa.to(torch.bfloat16), text, kernel, EVERY if early[j] else REACH)
         else:
             mv, ma = call(w, Cw, j, xv.to(torch.bfloat16), xa.to(torch.bfloat16), text, attention=attention)
@@ -723,6 +1041,11 @@ def walk(w, text, noise_v, noise_a, sigmas, log=print, step_cb=None, attention=N
         xa = xa + (sa[j + 1] - sa[j]) * ma.float()
         if step_cb is not None:
             step_cb(j, n)
+        if kernel is not None and j + 1 < n and early[j] and not early[j + 1]:
+            Cw.pop(("window", EVERY), None)      # the every-key calls are over: their keys and values leave the card
+        if j == 0 or (kernel is not None and j + 1 < n and early[j] != early[j + 1]):
+            torch.cuda.empty_cache()             # what the weights' arrival and the constants left pooled goes back to the card, and so do the
+                                                 # every-key calls' buffers before the window's calls take theirs, which are other sizes
         if j in (0, 1, n - 1):
             torch.cuda.synchronize()
             log(f"  call {j}: done at {time.perf_counter() - t0:.1f}s, reserved {torch.cuda.memory_reserved() / 2**30:.2f} GiB")

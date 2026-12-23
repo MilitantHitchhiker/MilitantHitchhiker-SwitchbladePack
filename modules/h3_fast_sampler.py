@@ -15,9 +15,16 @@ except Exception as e:
 _CACHE = {}
 
 
+def _release():
+    w = _CACHE.pop("w", None)
+    if w is not None:
+        w.close()
+    _CACHE.clear()
+
+
 def _weights(path):
     if _CACHE.get("path") != path:
-        _CACHE.clear()
+        _release()
         mm.unload_all_models(); mm.soft_empty_cache()
         _CACHE.update(path=path, w=hf.Weights(path))
     return _CACHE["w"]
@@ -77,17 +84,23 @@ class H3FastSampler:
             mm.throw_exception_if_processing_interrupted()
             pbar.update_absolute(j + 1, total)
 
-        with torch.no_grad():
-            mm.unload_all_models(); mm.soft_empty_cache()
-            text = hf.refine_text(states[0], path)
-            w = _weights(path)
-            xv, xa = hf.walk(w, text, noise_v.cuda(), noise_a.cuda(), sig, log=lambda s: print("[h3fast]", s), step_cb=step,
-                             attention=hf.ATTENTION[attention], spaced=True, window=True)
-            del text
-        out = comfy.nested_tensor.NestedTensor((xv.to(mm.intermediate_device()), xa.to(mm.intermediate_device())))
-        del xv, xa
+        try:
+            with torch.no_grad():
+                mm.unload_all_models(); mm.soft_empty_cache()
+                w = _weights(path)
+                w.ahead()                                # the weights start for the card while the text is refined
+                text = hf.refine_text(states[0], path)
+                xv, xa = hf.walk(w, text, noise_v.cuda(), noise_a.cuda(), sig, log=lambda s: print("[h3fast]", s), step_cb=step,
+                                 attention=hf.ATTENTION[attention], window=True)
+                del text, w
+            out = comfy.nested_tensor.NestedTensor((xv.to(mm.intermediate_device()), xa.to(mm.intermediate_device())))
+            del xv, xa
+        except BaseException:
+            _release()                                   # an interrupted run leaves nothing on the card and nothing being read
+            mm.soft_empty_cache()
+            raise
         if not keep_loaded:
-            _CACHE.clear()
+            _release()
         mm.soft_empty_cache()
         return ({"samples": out},)
 
