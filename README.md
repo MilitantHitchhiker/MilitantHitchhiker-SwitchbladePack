@@ -134,14 +134,14 @@ Walks MiniMax H3 text-to-video+audio with the pack's own forward of the pruned i
 The `octaves` schedule follows *Time as Measure, Not Ontology* (https://doi.org/10.5281/zenodo.21856533): sigma and the step index only order the evaluations, so the evaluations are placed on the content's own clock.
 
 #### H3 Fast Decode (`H3FastDecode`)
-Decodes H3's video latent with H3's own video VAE, combining the decoder's tiles inside each block instead of at the pixels.
+Decodes H3's video latent with H3's own video VAE, combining a chunk's tiles inside each block instead of at the pixels.
 
-- What ComfyUI's `VAE Decode` does with this VAE: it cuts the latent into overlapping tiles (16 x 16 tokens, over chunks of 7 latent frames), runs all 36 blocks of the decoder on every tile on its own, and cross-fades the finished pixels across the overlaps. Every token goes through every block once for each tile that holds it: 3.3 times at 864x480.
-- What this node does: the same tiles, the same global rows and the same cross-fade weights, with the cross-fade applied to each block's attention output. Attention is the only step that depends on which tile a token is in, so the matrices before and after it (nine tenths of a block) run once per token.
+- What ComfyUI's `VAE Decode` does with this VAE: it cuts the latent into chunks of 7 latent frames and each chunk into overlapping tiles of 16 x 16 tokens, runs all 36 blocks of the decoder on every tile on its own, and cross-fades the finished pixels across the overlaps: tile into tile across the picture, chunk into chunk over the 5 frames two chunks share. Every token goes through every block once for each tile that holds it: 3.3 times at 864x480.
+- What this node does: the chunks and their cross-fade in time are ComfyUI's. Inside a chunk it uses the same tiles, the same global rows and the same cross-fade weights across the picture, with that cross-fade applied to each block's attention output. Attention is the only step that depends on which tile a token is in, so the matrices before and after it (nine tenths of a block) run once per token of the chunk. Up to 1.6.2 the chunks were combined inside the blocks as well, with one weight for a latent frame, which is four frames of picture: the picture stepped going into the second and the sixth frame of every 17-frame cell (on one 1344x768 latent those two frames were 2.8 and 3.4 of 255 from `VAE Decode`'s where the others were 1.4 to 2.1; now all are 1.1 to 1.4).
 - Inputs: `samples` (H3's video latent, or the `H3 Fast Sampler`'s output, whose video part is decoded), `vae` (H3's video VAE, `minimax_h3_video_vae_int8_convrot`)
 - Output: `IMAGE`
-- Speed: at 864x480 on a 4090, a 10 s clip in 4.2 to 6.2 s where `VAE Decode` took 6.7 to 8.7 s in the same process (two runs).
-- The picture is close to `VAE Decode`'s, not identical (0.72 of 255 a pixel on average on that clip).
+- Speed: at 1344x768 on a 4090, a 5 s clip in 8.8 s where `VAE Decode` took 9.4 s in the same process (one run each; 7.3 s as 1.6.2 had it).
+- The picture is close to `VAE Decode`'s, not identical (1.24 of 255 a pixel on average on that clip).
 - A still, another VAE, or a clip whose stream does not fit on the card goes to ComfyUI's own decode.
 - Category: `MilitantAI/Switchblade/Generation`
 

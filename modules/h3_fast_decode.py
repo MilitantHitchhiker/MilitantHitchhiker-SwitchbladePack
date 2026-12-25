@@ -1,14 +1,20 @@
-"""H3 fast decode: H3's video VAE decoder with its tiles combined inside each block.
+"""H3 fast decode: H3's video VAE decoder with a chunk's tiles combined inside each block.
 
-ComfyUI's decode cuts the latent into overlapping tiles (16 x 16 tokens, over chunks of 7 latent frames: a cell of 5
-and the next 2), runs all 36 blocks of the decoder on every tile on its own, and cross-fades the finished pixels
-across the overlaps. So every token goes through every block once for each tile that holds it: 3.3 times at 864x480.
+ComfyUI's decode cuts the latent into chunks of 7 latent frames (a cell of 5 and the next 2) and each chunk into
+overlapping tiles of 16 x 16 tokens, runs all 36 blocks of the decoder on every tile on its own, and cross-fades the
+finished pixels across the overlaps: tile into tile across the picture, and chunk into chunk over the 5 frames two
+chunks share. So every token goes through every block once for each tile that holds it: 3.3 times at 864x480.
 
-This node uses the same tiles, the same global rows and the same cross-fade weights, but applies the cross-fade to
-each block's attention output instead of to the pixels. Attention is the only step that depends on which tile a token
-is in. So one stream is kept for the clip: q, k, v are made once per token, every tile attends within itself exactly
-as ComfyUI's does, a token's attention output is the cross-fade of what its tiles gave it, and the out-projection and
-MLP (nine tenths of a block) run once per token.
+This node keeps the chunks and their cross-fade in time exactly as ComfyUI has them. Inside a chunk it uses the same
+tiles, the same global rows and the same cross-fade weights across the picture, but applies that cross-fade to each
+block's attention output instead of to the pixels. Attention is the only step that depends on which tile a token is in.
+So a chunk is one stream: q, k, v are made once per token, every tile attends within itself exactly as ComfyUI's does,
+a token's attention output is the cross-fade of what its tiles gave it, and the out-projection and MLP (nine tenths of
+a block) run once per token of the chunk.
+
+Up to pack 1.6.2 the chunks were combined inside the blocks too, with one weight for each latent frame. A latent frame
+is four frames of picture, so where ComfyUI's fade runs 0, 0.2, 0.4, 0.6, 0.8 over the five shared frames, that one ran
+0, 0.5, 0.5, 0.5, 0.5: the picture stepped going into the second and the sixth frame of every 17-frame cell.
 
 The picture is close to VAE Decode's, not identical. A latent this does not cover (a still, another VAE, a clip too
 long for the card) goes to ComfyUI's own decode."""
@@ -39,12 +45,6 @@ def axis_weights(fsm, tokens):
     return [s // r for s in starts], lens[0] // r, torch.stack(w).float()
 
 
-def time_weights(first, last):
-    """A tile's 7 latent frames: the next cell's first one keeps a single frame and takes it from this chunk; its second
-    is ComfyUI's 5-frame cross-fade, half from each chunk."""
-    return [1.0 if first else 0.0, 1.0 if first else 0.5, 1.0, 1.0, 1.0, 1.0, 1.0 if last else 0.5]
-
-
 def covers(fsm, lat):
     """H3's stock video decoder on a clip of 5k + 2 latent frames"""
     dec = getattr(fsm, "decoder", None)
@@ -55,10 +55,12 @@ def covers(fsm, lat):
 
 
 def memory_needed(fsm, shape, dtype):
-    """bytes on the card beside the weights: the clip's stream, one chunk's q, k, v and cross-fade, one attention launch"""
+    """bytes on the card beside the weights: a chunk's stream, its q, k, v and cross-fade, one attention launch, and the
+    pixels of a chunk and of the frames it shares with the next"""
     a = fsm.decoder.transformer_blocks[0].attn
     D, b, (T, H, W) = a.heads * a.dim_head, torch.empty(0, dtype=dtype).element_size(), shape[2:]
-    return int(T * H * W * D * b * 1.2 + CHUNK * H * W * D * (3 * b + 8) + MAXB * 1800 * D * (4 * b + 12) + 2 ** 29)
+    pixels = (4 * CHUNK + 10) * 3 * (fsm.decoder.patch_size ** 2) * H * W * 4
+    return int(CHUNK * H * W * D * (4.2 * b + 8) + MAXB * 1800 * D * (4 * b + 12) + 2 * pixels + 2 ** 29)
 
 
 def decode(fsm, z, step=None):
@@ -71,103 +73,89 @@ def decode(fsm, z, step=None):
     a0 = dec.transformer_blocks[0].attn
     heads, dh = a0.heads, a0.dim_head
     D, S, HW, dev, dt = heads * dh, 1 + dec.num_register_tokens, H * W, z.device, z.dtype
-    n, N = T // CELL, T * HW                                     # chunks; tokens
+    n, M = T // CELL, CHUNK * HW                                 # chunks; tokens of a chunk
     ys, th, wy = axis_weights(fsm, H)
     xs, tw, wx = axis_weights(fsm, W)
     tiles = [(iy, ix) for iy in range(len(ys)) for ix in range(len(xs))]
     nt = len(tiles)
 
-    # positions at ComfyUI's steps (only differences enter the attention); a tile's global rows sit at its middle, as there
-    ids = torch.stack(torch.meshgrid((torch.arange(T) + 0.5) * 2 / CHUNK, (torch.arange(H) + 0.5) * 2 / th,
+    # a chunk's positions at ComfyUI's steps; a tile's global rows sit at its middle, as there
+    ids = torch.stack(torch.meshgrid((torch.arange(CHUNK) + 0.5) * 2 / CHUNK, (torch.arange(H) + 0.5) * 2 / th,
                                      (torch.arange(W) + 0.5) * 2 / tw, indexing="ij"), -1).reshape(1, -1, 3).to(dev)
     table = dec.pos_embed(ids).to(dt)
-    rid = torch.tensor([[(CELL * i + CHUNK / 2) * 2 / CHUNK, (ys[iy] + th / 2) * 2 / th, (xs[ix] + tw / 2) * 2 / tw]
-                        for i in range(n) for iy, ix in tiles]).repeat_interleave(S, 0)[None].to(dev)
+    rid = torch.tensor([[1.0, (ys[iy] + th / 2) * 2 / th, (xs[ix] + tw / 2) * 2 / tw]
+                        for iy, ix in tiles]).repeat_interleave(S, 0)[None].to(dev)
     rtable = dec.pos_embed(rid).to(dt)
     del ids, rid
 
-    x = torch.empty(N + S * n * nt, D, dtype=dt, device=dev)     # one stream: the clip's tokens, then five global rows a tile a chunk
-    zt = z[0].permute(1, 2, 3, 0).reshape(-1, C)
-    for r in range(0, N, ROWS):
-        x[r:min(N, r + ROWS)] = dec.x_embedder(zt[r:r + ROWS])
-    x[N:] = torch.cat([comfy.ops.cast_to_input(dec.register_tokens[0], x), x.new_zeros(1, D)], 0).repeat(n * nt, 1)
-    del zt, z
-
-    # a block's q, k, v for the 7 latent frames of the chunk at hand (frame t in slot t % 7), then that chunk's global rows
-    Q, K, V = (torch.empty(CHUNK * HW + nt * S, heads, dh, dtype=dt, device=dev) for _ in range(3))
-    acc = torch.zeros(CHUNK * HW, D, dtype=torch.float32, device=dev)      # the chunk's cross-faded attention output
+    # for each tile: the rows it asks from and reads (its tokens in the chunk's 7 latent frames, then its global rows),
+    # where its answers go in the chunk, and the cross-fade weights across the picture
     grid = torch.arange(HW).view(H, W)
     cell = [grid[ys[iy]:ys[iy] + th, xs[ix]:xs[ix] + tw].reshape(-1) for iy, ix in tiles]
     space = torch.stack([(wy[iy][ys[iy]:ys[iy] + th, None] * wx[ix][None, xs[ix]:xs[ix] + tw]).reshape(-1) for iy, ix in tiles])
-    cache = {}
+    to = torch.stack([torch.cat([p * HW + g for p in range(CHUNK)]) for g in cell]).to(dev)
+    ki = torch.cat([to, torch.stack([M + k * S + torch.arange(S) for k in range(nt)]).to(dev)], 1)
+    w = space.repeat(1, CHUNK).to(dev)
 
-    def plan(i):
-        """for chunk i: rows of Q each tile asks from, rows of K and V it reads, where its answers go in acc, and their weights"""
-        first, last, phase = i == 0, i == n - 1, (CELL * i) % CHUNK
-        if (first, last, phase) not in cache:
-            p0 = 0 if first else 1                               # a later chunk's first frame takes nothing from it
-            wt = time_weights(first, last)
-            reg = [CHUNK * HW + k * S + torch.arange(S) for k in range(nt)]
-            ki = torch.stack([torch.cat([((phase + p) % CHUNK) * HW + g for p in range(CHUNK)] + [reg[k]]) for k, g in enumerate(cell)])
-            qi = torch.stack([torch.cat([((phase + p) % CHUNK) * HW + g for p in range(p0, CHUNK)] + [reg[k]]) for k, g in enumerate(cell)])
-            to = torch.stack([torch.cat([p * HW + g for p in range(p0, CHUNK)]) for g in cell])
-            w = torch.cat([space * wt[p] for p in range(p0, CHUNK)], 1)
-            cache[(first, last, phase)] = tuple(t.to(dev) for t in (qi, ki, to, w))
-        return cache[(first, last, phase)]
-
+    x = torch.empty(M + nt * S, D, dtype=dt, device=dev)         # one stream a chunk: its tokens, then five global rows a tile
+    Q, K, V = (torch.empty(M + nt * S, heads, dh, dtype=dt, device=dev) for _ in range(3))
+    acc = torch.empty(M, D, dtype=torch.float32, device=dev)     # the chunk's cross-faded attention output
+    rout = torch.empty(nt, S, D, dtype=dt, device=dev)
     blocks = dec.transformer_blocks
-    for j, blk in enumerate(blocks):
-        attn = blk.attn
-        r = comfy.ops.linear_input_act(attn.to_qkv, x[N:], "rms_norm", act_weight=blk.norm1).view(1, -1, heads, 3 * dh)
-        rq, rk, rv = r.chunk(3, -1)
-        rq, rk = attn.rms_rope(rq, rk, rtable)
-        rout = torch.empty(n * nt, S, D, dtype=dt, device=dev)
-        done = 0                                                 # latent frames whose q, k, v for this block are in the ring
-        for i in range(n):
-            c0 = CELL * i
-            while done < c0 + CHUNK:                             # made from the stream as it enters the block
-                e = min(c0 + CHUNK, done + max(1, ROWS // HW))
-                o = comfy.ops.linear_input_act(attn.to_qkv, x[done * HW:e * HW], "rms_norm", act_weight=blk.norm1)
+    p, pt = dec.patch_size, dec.patch_size_t
+    cell_frames, shared = 1 + (CELL - 1) * pt, 1 + (CHUNK - CELL - 1) * pt       # 17 frames a cell; 5 that two chunks both decode
+    out = torch.empty(1, dec.out_channels, n * cell_frames + shared, H * p, W * p, dtype=torch.float32, device=mm.intermediate_device())
+    ramp = (torch.arange(shared, dtype=torch.float32, device=dev) / shared).view(1, 1, -1, 1, 1)   # ComfyUI's fade over those 5
+
+    def pixels(t0, t1):
+        """the chunk's latent frames t0 .. t1 - 1 as picture; the first of them is a cell's first and keeps its last frame"""
+        ys_ = []
+        for t in range(t0, t1):
+            y = unpatchify(dec.proj_out(dec.norm_out(x[t * HW:(t + 1) * HW]))[None], 1, 1, H, W, dec.out_channels, pt, p)
+            ys_.append((y[:, :, pt - 1:] if t == t0 else y).float())
+        return torch.cat(ys_, 2)
+
+    tail = None                                                  # the frames the chunk before decoded of this one's cell
+    for i in range(n):
+        zt = z[0, :, CELL * i:CELL * i + CHUNK].permute(1, 2, 3, 0).reshape(-1, C)
+        for r0 in range(0, M, ROWS):
+            x[r0:min(M, r0 + ROWS)] = dec.x_embedder(zt[r0:r0 + ROWS])
+        x[M:] = torch.cat([comfy.ops.cast_to_input(dec.register_tokens[0], x), x.new_zeros(1, D)], 0).repeat(nt, 1)
+        del zt
+        for j, blk in enumerate(blocks):
+            attn = blk.attn
+            for r0 in range(0, M, ROWS):
+                r1 = min(M, r0 + ROWS)
+                o = comfy.ops.linear_input_act(attn.to_qkv, x[r0:r1], "rms_norm", act_weight=blk.norm1)
                 qq, kk, vv = o.view(1, -1, heads, 3 * dh).chunk(3, -1)
-                qq, kk = attn.rms_rope(qq, kk, table[:, done * HW:e * HW])
-                for t in range(done, e):
-                    src, dst = slice((t - done) * HW, (t - done + 1) * HW), slice((t % CHUNK) * HW, (t % CHUNK + 1) * HW)
-                    Q[dst], K[dst], V[dst] = qq[0, src], kk[0, src], vv[0, src]
-                done = e
+                qq, kk = attn.rms_rope(qq, kk, table[:, r0:r1])
+                Q[r0:r1], K[r0:r1], V[r0:r1] = qq[0], kk[0], vv[0]
                 del o, qq, kk, vv
-            g = slice(i * nt * S, (i + 1) * nt * S)
-            Q[CHUNK * HW:], K[CHUNK * HW:], V[CHUNK * HW:] = rq[0, g], rk[0, g], rv[0, g]
-            qi, ki, to, w = plan(i)
+            r = comfy.ops.linear_input_act(attn.to_qkv, x[M:], "rms_norm", act_weight=blk.norm1).view(1, -1, heads, 3 * dh)
+            rq, rk, rv = r.chunk(3, -1)
+            rq, rk = attn.rms_rope(rq, rk, rtable)
+            Q[M:], K[M:], V[M:] = rq[0], rk[0], rv[0]
+            del r, rq, rk, rv
+            acc.zero_()
             for b0 in range(0, nt, MAXB):                        # every tile attends within itself, as ComfyUI's does
                 b1 = min(nt, b0 + MAXB)
-                o = attn.attention(Q[qi[b0:b1]].transpose(1, 2), K[ki[b0:b1]].transpose(1, 2), V[ki[b0:b1]].transpose(1, 2))
+                o = attn.attention(Q[ki[b0:b1]].transpose(1, 2), K[ki[b0:b1]].transpose(1, 2), V[ki[b0:b1]].transpose(1, 2))
                 acc.index_add_(0, to[b0:b1].reshape(-1), (o[:, :-S].float() * w[b0:b1, :, None]).reshape(-1, D))   # the cross-fade
-                rout[i * nt + b0:i * nt + b1] = o[:, -S:]
+                rout[b0:b1] = o[:, -S:]
                 del o
-            keep = CHUNK if i == n - 1 else CELL                 # these frames have heard from every chunk that holds them
-            for r0 in range(0, keep * HW, ROWS):
-                r1 = min(keep * HW, r0 + ROWS)
-                x[c0 * HW + r0:c0 * HW + r1] = blk.post_attention(acc[r0:r1].to(dt), x[c0 * HW + r0:c0 * HW + r1])
-            if i < n - 1:
-                acc[:(CHUNK - CELL) * HW] = acc[CELL * HW:].clone(); acc[(CHUNK - CELL) * HW:] = 0
-            else:
-                acc.zero_()
-        x[N:] = blk.post_attention(rout.view(-1, D), x[N:])
-        del r, rq, rk, rv, rout
-        if step is not None:
-            step(j, len(blocks))
-    del Q, K, V, acc
-
-    p, pt = dec.patch_size, dec.patch_size_t
-    frames = sum(pt if t % CELL else 1 for t in range(T))
-    out = torch.empty(1, dec.out_channels, frames, H * p, W * p, dtype=torch.float32, device=mm.intermediate_device())
-    f = 0
-    for t in range(T):
-        y = unpatchify(dec.proj_out(dec.norm_out(x[t * HW:(t + 1) * HW]))[None], 1, 1, H, W, dec.out_channels, pt, p)
-        if t % CELL == 0:
-            y = y[:, :, pt - 1:]
-        out[:, :, f:f + y.shape[2]].copy_(fsm._finalize_pixels(y))
-        f += y.shape[2]
+            for r0 in range(0, M, ROWS):
+                r1 = min(M, r0 + ROWS)
+                x[r0:r1] = blk.post_attention(acc[r0:r1].to(dt), x[r0:r1])
+            x[M:] = blk.post_attention(rout.view(-1, D), x[M:])
+            if step is not None:
+                step(i * len(blocks) + j, n * len(blocks))
+        own = pixels(0, CELL)                                    # this cell's 17 frames
+        if tail is not None:                                     # its first 5 fade in from the chunk before, as ComfyUI's do
+            own[:, :, :shared] = tail * (1 - ramp) + own[:, :, :shared] * ramp
+        out[:, :, i * cell_frames:(i + 1) * cell_frames].copy_(fsm._finalize_pixels(own))
+        tail = pixels(CELL, CHUNK)
+        del own
+    out[:, :, n * cell_frames:].copy_(fsm._finalize_pixels(tail))
     return out
 
 
@@ -194,7 +182,7 @@ class H3FastDecode:
         if not covers(fsm, lat):
             return (_stock(vae, lat),)
         need = memory_needed(fsm, lat.shape, vae.vae_dtype)
-        blocks = len(fsm.decoder.transformer_blocks)
+        blocks = len(fsm.decoder.transformer_blocks) * (lat.shape[2] // CELL)   # a block of a chunk is a step
         pbar = comfy.utils.ProgressBar(blocks * lat.shape[0])
         with torch.no_grad():
             mm.load_models_gpu([vae.patcher], memory_required=need, force_full_load=getattr(vae, "disable_offload", False))
