@@ -567,6 +567,27 @@ def int8_attention(q, k, v, block, seg):
 
 ATTENTION = {"bf16": dense_attention, "int8": int8_attention}
 
+SPARSE_ROWS = 12288   # under this many rows the every-key kernel is the faster one (Comfy Kitchen's own figure for its sparse kernel)
+
+
+def sparse_attention(q, k, v, block, seg):
+    """Comfy Kitchen's block-sparse kernel (`sol_attn`), which ComfyUI's 'Model Sparse Attention' node runs on H3, at that
+    node's settings. Keys lie in blocks of 64 rows, as the clip has them. Every 64 queries score the blocks by their mean
+    key and read key by key the blocks that clear 1.3 sigmas of those scores, the blocks either side of their own, and the
+    256 highest-scoring single keys outside those; every other block they read as one pooled key, so the whole clip stays
+    in the softmax. The words and sound ahead of the clip are read key by key by every query, and as queries they read
+    every key themselves: on H3's own rows at 1344x768 the words came out 0.14 to 0.48 off the exact read otherwise. The
+    clip's rows are 0.05 to 0.16 off it in the calls after the ones that lay the clip out and 0.07 to 0.20 in those. The
+    last block reads every key through the INT8 kernel: its scores run to the thousands, and there the sound rows were
+    0.07 off through this kernel against 0.02."""
+    if block == LAYERS - 1:
+        return int8_attention(q, k, v, block, seg)
+    ahead = -(-seg["video"][0] // 64)
+    return ck.sol_attn(q[None], k[None], v[None], tau=1.3, sink_blocks=[0, ahead], sink_q=[0, ahead], token_aug=256)[0]
+
+
+SPARSE = {int8_attention: sparse_attention}   # the walk's attention to its sparse form, where the card and Comfy Kitchen have the kernel
+
 
 # ================================================================ our form: resolved once per walk, remainder per call
 SEGS = ("text", "audio", "video")
@@ -760,27 +781,38 @@ def refine_text(states, path, device="cuda"):
 # Attention over the whole clip costs tokens x tokens, so a clip twice as long costs four times as much. Here the calls that
 # decide fine structure read a window of fixed width that slides along the clip, so their work is tokens x window: a second
 # of clip costs the same wherever it sits and the clip's length is the only thing that multiplies it. The calls that lay the
-# clip out (those landing at odds 1/16 or less, `LAYOUT_ODDS`) still read every key: with them on the window too, a 10 s clip
-# drifted and grew a second boat by 8 s; with them reading the whole clip it kept the layout of the every-key clip at every
-# time looked at. Those calls once ran on every second token in height and width as well. At 1344x768 that marked the picture
+# clip out (those landing at odds 1/16 or less, `LAYOUT_ODDS`) still read the whole clip: with them on the window too, a 10 s
+# clip drifted and grew a second boat by 8 s; with them reading the whole clip it kept the layout of the every-key clip at
+# every time looked at. Either kind of launch goes through the sparse kernel where it has the keys for it (`sparse_kernel`). Those calls once ran on every second token in height and width as well. At 1344x768 that marked the picture
 # (pale streaks; a pale fan with only the calls at 1/32 or less thinned), so every call is on every token.
 CELL = 5                         # H3's own time cell: 5 latent frames = 17 frames
 AUDIO_STEPS = 17 * 40.0 / 24.0   # audio latent steps in one cell (40 a second)
 REACH = 3                        # a cell reads at least 3 cells either side of itself: 7 cells = 119 frames, the shortest clip H3 is trained on
 REQUANT = 2660                   # the INT8 kernel prepares a key for a launch in the time it attends 2,660 queries to it (base20, 4090)
-EVERY = (10 ** 6, 6)             # (reach, cells of queries a launch): every key, through the same block
+EVERY = (10 ** 6, 6)             # (reach, cells of queries a launch): the whole clip, through the same block
 
 
-def int8_kernel(q, k, v):
-    """[heads, m, dim] queries against [heads, M, dim] keys and values through Comfy Kitchen's INT8 kernel"""
-    return ck.int8_attention(q[None], k[None], v[None])[0]
+def int8_kernel(q, k, v, place):
+    """[m, heads, dim] queries against [M, heads, dim] keys and values through Comfy Kitchen's INT8 kernel"""
+    return ck.int8_attention(q.transpose(0, 1)[None], k.transpose(0, 1)[None], v.transpose(0, 1)[None])[0].transpose(0, 1)
 
 
-def dense_kernel(q, k, v):
+def dense_kernel(q, k, v, place):
     out = torch.empty_like(q)
-    for r in range(0, q.shape[1], 1024):
-        out[:, r:r + 1024] = F.scaled_dot_product_attention(q[None, :, r:r + 1024], k[None], v[None])[0]
+    kh, vh = k.transpose(0, 1)[None], v.transpose(0, 1)[None]
+    for r in range(0, q.shape[0], 1024):
+        out[r:r + 1024] = F.scaled_dot_product_attention(q[r:r + 1024].transpose(0, 1)[None], kh, vh)[0].transpose(0, 1)
     return out
+
+
+def sparse_kernel(q, k, v, place):
+    """`sparse_attention` on a window. place: the key row the first query is, how many of the keys are the clip's, how many of
+    the queries are. The clip's keys come first, in the clip's order, and its queries are a run of them, so every query has
+    the blocks either side of its own; the text and sound behind them are read key by key by every query, and the sound
+    rows, which come last among the queries, read every key themselves."""
+    at, clip, m = place
+    return ck.sol_attn(q[None], k[None], v[None], tau=1.3, sink_blocks=[clip // 64, -(-k.shape[0] // 64)],
+                       sink_q=[m // 64, -(-q.shape[0] // 64)], token_aug=256, q_offset=at)[0]
 
 
 KERNEL = {int8_attention: int8_kernel, dense_attention: dense_kernel}   # the walk's attention to its launch on a window
@@ -791,6 +823,12 @@ def _bmm(a, b):
         return torch.bmm(a, b)
     except RuntimeError:
         return torch.bmm(a.float(), b.float())
+
+
+def spare_cells(width, hop):
+    """Cells of room a window's buffer has past its width. The cells lie in the clip's order and each new one goes in behind
+    the last, so the window slides along the buffer; when the room is used up the cells held move to its front."""
+    return max(hop, width // 2)
 
 
 def window_plan(lt, slot, reach):
@@ -821,7 +859,8 @@ def working_bytes(shape, window=False, every_first=False):
     if not window or cells <= width:
         fine = first = BASE + (N + tail) * ROW
     else:
-        fine = N * HIDDEN * 4 + (width * slot + tail) * (kv + 25 * 1024) + hop * slot * 70 * 1024 + slot * 45 * 1024
+        fine = (N * HIDDEN * 4 + (width * slot + tail) * (kv + 25 * 1024) + spare_cells(width, hop) * slot * kv
+                + hop * slot * 70 * 1024 + slot * 45 * 1024)
         first = N * kv + N * (HIDDEN * 4 + 25 * 1024) + (6 * N // cells) * 70 * 1024   # every key and value, the stream, a launch
     return max(fine, (first if every_first else fine) + FOLD)
 
@@ -829,7 +868,8 @@ def working_bytes(shape, window=False, every_first=False):
 class Window:
     """One layout's cells and groups, their rotary rows, and the block that runs over them.
     Queries go to the kernel a group of `hop` cells at a time against one window of 2 reach + hop cells, so every cell has
-    at least `reach` cells either side. hop is where the kernel's two costs balance: pairs grow with the window, key
+    at least `reach` cells either side. The window's keys lie in the clip's order, as rows of [heads, dim], which is how the
+    sparse kernel needs them. hop is where the every-key kernel's two costs balance: pairs grow with the window, key
     preparation falls with the hop, so hop = sqrt(2 reach REQUANT / tokens in a cell)."""
     def __init__(self, seg, lt, table, reach):
         L = seg["text"][1]
@@ -851,8 +891,11 @@ class Window:
         short = (self.frames[-1][1] - self.frames[-1][0]) * n
         self.partial = short != self.slot                                        # a short last cell rides in the tail, not in a slot
         amax = max(self.audio[hi][1] - self.audio[lo][0] for lo, hi in (self.span(*g) for g in self.groups))
-        self.cap = min(self.width, cells) * self.slot + L + 2 * amax + (short if self.partial else 0)
-        self.Kb = self.Vb = None                                                 # the window's keys and values, as the kernel reads them
+        self.tail = L + 2 * amax + (short if self.partial else 0)                # what lies behind the window's cells: a short last cell, text, sound
+        self.spare = 0 if self.whole else spare_cells(self.width, self.hop)
+        self.keys = min(self.width, cells) * self.slot + self.tail               # the most keys a launch reads
+        self.cap = self.keys + self.spare * self.slot
+        self.Kb = self.Vb = None                                                 # the window's keys and values, [rows, heads, dim], as the kernel reads them
 
     def span(self, c0, c1):
         """the cells the group [c0, c1) reads: `width` of them, reach either side, held at that width where the clip ends"""
@@ -863,7 +906,6 @@ class Window:
         L, at, n, S_, last = self.L, self.at, self.n, self.slot, self.cells - 1
         dev = xv.device
         qw, kw = w[p + "attn.q_norm.weight"], w[p + "attn.k_norm.weight"]
-        hm = lambda t: t.transpose(0, 1)                                         # [rows, heads, dim] seen as [heads, rows, dim]
 
         def roped(x, Bk, tab):
             """a stream's rows to its normed, rotated q and k and its v, each [rows, heads, dim]"""
@@ -895,77 +937,72 @@ class Window:
 
         q_t, k_t, v_t = roped(xt, B["text"], self.tab_text)                      # text and audio are short: once a block, whole
         q_a, k_a, v_a = roped(xa, B["audio"], self.tab_audio)
-        Qt, Kt, Vt = hm(q_t).contiguous(), hm(k_t).contiguous(), hm(v_t).contiguous()
-        Ka, Va = hm(k_a).contiguous(), hm(v_a).contiguous()
+        Qt = q_t.transpose(0, 1).contiguous()                                    # [heads, L, dim]
 
         lse, part = [], []                                                       # the text reads the whole clip, a piece at a time:
 
         def text_reads(K, V):                                                    # each piece's share of the sum and its log weight
-            logit = _bmm(Qt, K.transpose(1, 2)).float() * (HD ** -0.5)           # [heads, L, m]
+            logit = _bmm(Qt, K.permute(1, 2, 0)).float() * (HD ** -0.5)          # [heads, L, m]
             lse.append(torch.logsumexp(logit, -1))
-            part.append(_bmm(torch.softmax(logit, -1).to(torch.bfloat16), V).float())
+            part.append(_bmm(torch.softmax(logit, -1).to(torch.bfloat16), V.transpose(0, 1)).float())
 
-        text_reads(Kt, Vt)
-        text_reads(Ka, Va)
+        text_reads(k_t, v_t)
+        text_reads(k_a, v_a)
         if self.Kb is None:
-            self.Kb = torch.empty(HEADS, self.cap, HD, dtype=torch.bfloat16, device=dev)
-            self.Vb = torch.empty(HEADS, self.cap, HD, dtype=torch.bfloat16, device=dev)
+            self.Kb = torch.empty(self.cap, HEADS, HD, dtype=torch.bfloat16, device=dev)
+            self.Vb = torch.empty(self.cap, HEADS, HD, dtype=torch.bfloat16, device=dev)
         Kb, Vb = self.Kb, self.Vb
-        slots, ready, Q, short = [], 0, {}, None
+        first, at0, end, ready, Q, short = 0, 0, 0, 0, {}, None                  # the first cell held and its row, the row past the last, the next cell to come
         oa = torch.empty(2 * at, (HEADS * HD), dtype=torch.bfloat16, device=dev)
         for gi, (c0, c1) in enumerate(self.groups):
             lo, hi = self.span(c0, c1)
-            free = [i for i, g in enumerate(slots) if g < lo]                    # a cell never comes back, so below lo means it has left
+            at0, first = at0 + (lo - first) * S_, lo                             # a cell never comes back, so those below lo have left
             while ready <= hi:
                 f0, f1 = self.frames[ready]
                 q, k, v = roped(xv[f0 * n:f1 * n], B["video"], self.tab_video[ready])
                 g2 = ready // self.hop
                 d0, d1 = self.groups[g2]
                 s, e = self.audio[d0][0], self.audio[d1 - 1][1]
-                if g2 not in Q:                                                  # a group's queries: its audio, then its video cells
-                    Q[g2] = torch.empty(HEADS, 2 * (e - s) + (self.frames[d1 - 1][1] - self.frames[d0][0]) * n, HD, dtype=torch.bfloat16, device=dev)
-                    Q[g2][:, :e - s] = hm(q_a[s:e])
-                    Q[g2][:, e - s:2 * (e - s)] = hm(q_a[at + s:at + e])
-                off = 2 * (e - s) + (f0 - self.frames[d0][0]) * n
-                Q[g2][:, off:off + q.shape[0]] = hm(q)
+                if g2 not in Q:                                                  # a group's queries: its video cells, then its audio
+                    m = (self.frames[d1 - 1][1] - self.frames[d0][0]) * n
+                    Q[g2] = torch.empty(m + 2 * (e - s), HEADS, HD, dtype=torch.bfloat16, device=dev)
+                    Q[g2][m:m + e - s] = q_a[s:e]
+                    Q[g2][m + e - s:] = q_a[at + s:at + e]
+                off = (f0 - self.frames[d0][0]) * n
+                Q[g2][off:off + q.shape[0]] = q
                 if self.partial and ready == last:
-                    short = (hm(k).contiguous(), hm(v).contiguous())
+                    short = (k.contiguous(), v.contiguous())
                     text_reads(*short)
                 else:
-                    i = free.pop() if free else len(slots)
-                    if i == len(slots):
-                        slots.append(ready)
-                    else:
-                        slots[i] = ready
-                    Kb[:, i * S_:(i + 1) * S_] = hm(k)
-                    Vb[:, i * S_:(i + 1) * S_] = hm(v)
-                    text_reads(Kb[:, i * S_:(i + 1) * S_], Vb[:, i * S_:(i + 1) * S_])
+                    if end + S_ + self.tail > self.cap:                          # no room behind the last cell: the cells held move to the front,
+                        assert at0 >= S_                                         # one at a time, each to rows wholly ahead of its own
+                        for c in range((end - at0) // S_):
+                            Kb[c * S_:(c + 1) * S_] = Kb[at0 + c * S_:at0 + (c + 1) * S_]
+                            Vb[c * S_:(c + 1) * S_] = Vb[at0 + c * S_:at0 + (c + 1) * S_]
+                        at0, end = 0, end - at0
+                    Kb[end:end + S_] = k
+                    Vb[end:end + S_] = v
+                    text_reads(Kb[end:end + S_], Vb[end:end + S_])
+                    end += S_
                 del q, k, v
                 ready += 1
-            for i in sorted(free, reverse=True):                                 # a slot left empty: the last slot moves into it
-                j = len(slots) - 1
-                if i != j:
-                    Kb[:, i * S_:(i + 1) * S_] = Kb[:, j * S_:(j + 1) * S_]
-                    Vb[:, i * S_:(i + 1) * S_] = Vb[:, j * S_:(j + 1) * S_]
-                    slots[i] = slots[j]
-                slots.pop()
-            s0, e1 = self.audio[lo][0], self.audio[hi][1]                        # the tail: text, the window's audio, a short last cell
-            tail = [(Kt, Vt), (Ka[:, s0:e1], Va[:, s0:e1]), (Ka[:, at + s0:at + e1], Va[:, at + s0:at + e1])]
-            if short is not None and hi == last:
-                tail.append(short)
-            mk = len(slots) * S_
+            s0, e1 = self.audio[lo][0], self.audio[hi][1]                        # behind the cells: a short last cell, then text and the window's audio
+            ends = short is not None and hi == last
+            tail = ([short] if ends else []) + [(k_t, v_t), (k_a[s0:e1], v_a[s0:e1]), (k_a[at + s0:at + e1], v_a[at + s0:at + e1])]
+            mk = end
             for tk, tv in tail:
-                Kb[:, mk:mk + tk.shape[1]] = tk
-                Vb[:, mk:mk + tk.shape[1]] = tv
-                mk += tk.shape[1]
+                Kb[mk:mk + tk.shape[0]] = tk
+                Vb[mk:mk + tk.shape[0]] = tv
+                mk += tk.shape[0]
             Qg = Q.pop(gi)
-            o = kernel(Qg, Kb[:, :mk], Vb[:, :mk])
-            o = o.transpose(0, 1).reshape(Qg.shape[1], (HEADS * HD))
             s, e = self.audio[c0][0], self.audio[c1 - 1][1]
-            oa[s:e] = o[:e - s]
-            oa[at + s:at + e] = o[e - s:2 * (e - s)]
+            m = Qg.shape[0] - 2 * (e - s)
+            clip = end - at0 + (short[0].shape[0] if ends else 0)
+            o = kernel(Qg, Kb[at0:mk], Vb[at0:mk], ((c0 - lo) * S_, clip, m)).reshape(Qg.shape[0], (HEADS * HD))
+            oa[s:e] = o[m:m + e - s]
+            oa[at + s:at + e] = o[m + e - s:]
             r0, r1 = self.frames[c0][0] * n, self.frames[c1 - 1][1] * n
-            mlp(o[2 * (e - s):], xv[r0:r1], B["video"], out=xv[r0:r1])        # its old rows were last read here, as the residual
+            mlp(o[:m], xv[r0:r1], B["video"], out=xv[r0:r1])                     # its old rows were last read here, as the residual
             del o, Qg
         wts = torch.softmax(torch.stack(lse), 0).unsqueeze(-1)                   # [pieces, heads, L, 1]
         o_t = (wts * torch.stack(part)).sum(0).transpose(0, 1).reshape(L, (HEADS * HD)).to(torch.bfloat16)
@@ -973,9 +1010,10 @@ class Window:
         return out
 
 
-def call_windowed(w, Cw, j, video_x, audio_x, context, kernel, reach):
+def call_windowed(w, Cw, j, video_x, audio_x, context, kernel, reach, last=None):
     """`call`, each block run a group of cells at a time over its window (reach EVERY: over every key). The video stream is
-    held once and brought in and out a chunk of rows at a time, so memory follows the window, not the clip."""
+    held once and brought in and out a chunk of rows at a time, so memory follows the window, not the clip.
+    last: the launch of the last block, where it is another."""
     seg, Bj = Cw["seg"], Cw["blocks"][j]
     _, _, lt, lh, lw = video_x.shape
     at = audio_x.shape[-1]
@@ -991,7 +1029,7 @@ def call_windowed(w, Cw, j, video_x, audio_x, context, kernel, reach):
                    w["audio_patch_proj.weight"], w["audio_patch_proj.bias"]).to(torch.bfloat16)
     txt = context[0].to(torch.bfloat16).contiguous()
     for i in range(LAYERS):
-        txt, aud, vid = win.block(w, f"blocks.{i}.", Bj[i], txt, aud, vid, kernel)
+        txt, aud, vid = win.block(w, f"blocks.{i}.", Bj[i], txt, aud, vid, last if last is not None and i == LAYERS - 1 else kernel)
     res = {}
     for name, x, head in (("video", vid, "final_layer.video_out"), ("audio", aud, "final_layer.audio_out")):
         scale, shift = Cw["finals"][j][name]
@@ -1004,7 +1042,7 @@ def call_windowed(w, Cw, j, video_x, audio_x, context, kernel, reach):
 
 
 LAYOUT_ODDS = 1.0 / 16.0   # a call landing at odds (1 - sigma) / sigma no finer than this lays the clip out: on a clip longer than
-                           # the window it reads every key
+                           # the window it reads the whole clip
 
 
 def walk(w, text, noise_v, noise_a, sigmas, log=print, step_cb=None, attention=None, window=False):
@@ -1012,8 +1050,10 @@ def walk(w, text, noise_v, noise_a, sigmas, log=print, step_cb=None, attention=N
     x' = x + (sigma' - sigma) * velocity. Latents stay f32 between calls, in the streams' own units. Every call is on
     every token.
     window: where the clip is longer than the window (9 cells = 153 frames at 864x480), the calls after the ones that lay the
-    clip out (`LAYOUT_ODDS`) read a window of fixed width (`Window`), and those read every key a group of cells at a time. A
-    clip the window covers runs as the plain call."""
+    clip out (`LAYOUT_ODDS`) read a window of fixed width (`Window`), and those read the whole clip a group of cells at a
+    time. A clip the window covers runs as the plain call.
+    With the INT8 attention, every launch on `SPARSE_ROWS` keys or more reads the blocks of keys it routes to key by key and
+    the rest pooled (`sparse_attention`, `sparse_kernel`), in all but the last block."""
     sv = [float(s) for s in sigmas]
     sa = [float(time_shift_sigma(torch.tensor(s, dtype=torch.float64), SHIFT_V, SHIFT_A)) if s > 0 else 0.0 for s in sv]
     n = sum(1 for s in sv[:-1] if s > 0)
@@ -1028,21 +1068,28 @@ def walk(w, text, noise_v, noise_a, sigmas, log=print, step_cb=None, attention=N
     if kernel is not None:
         win = Cw[("window", REACH)] = Window(Cw["seg"], shape[1], Cw["table"], REACH)
         kernel = None if win.whole else kernel
+    rows = Cw["seg"]["video"][1]
+    has = attention in SPARSE and getattr(ck, "sol_attn_is_available", lambda device: False)(noise_v.device)   # without the kernel, every key
+    sparse = SPARSE[attention] if has and kernel is None and rows >= SPARSE_ROWS else None
+    routed = {EVERY: has and rows >= SPARSE_ROWS, REACH: has and win.keys >= SPARSE_ROWS} if kernel is not None else {}
     torch.cuda.synchronize(); log(f"walk laid out for {n} sigmas: {time.perf_counter() - t0:.2f}s"
-                                  + (f"; {sum(early)} calls read every key, {n - sum(early)} a window of {win.width} of the clip's {win.cells} cells" if kernel else ""))
+                                  + (f"; {sum(early)} calls read the whole clip, {n - sum(early)} a window of {win.width} of its {win.cells} cells" if kernel else "")
+                                  + ("; a launch reads its routed blocks of keys key by key and the rest pooled" if sparse or any(routed.values()) else ""))
     xv, xa = noise_v.float() * sv[0], noise_a.float() * sa[0]
     t0 = time.perf_counter()
     for j in range(n):
         if kernel is not None:
-            mv, ma = call_windowed(w, Cw, j, xv.to(torch.bfloat16), xa.to(torch.bfloat16), text, kernel, EVERY if early[j] else REACH)
+            reach = EVERY if early[j] else REACH
+            mv, ma = call_windowed(w, Cw, j, xv.to(torch.bfloat16), xa.to(torch.bfloat16), text,
+                                   sparse_kernel if routed[reach] else kernel, reach, last=kernel if routed[reach] else None)
         else:
-            mv, ma = call(w, Cw, j, xv.to(torch.bfloat16), xa.to(torch.bfloat16), text, attention=attention)
+            mv, ma = call(w, Cw, j, xv.to(torch.bfloat16), xa.to(torch.bfloat16), text, attention=sparse or attention)
         xv = xv + (sv[j + 1] - sv[j]) * mv.float()
         xa = xa + (sa[j + 1] - sa[j]) * ma.float()
         if step_cb is not None:
             step_cb(j, n)
         if kernel is not None and j + 1 < n and early[j] and not early[j + 1]:
-            Cw.pop(("window", EVERY), None)      # the every-key calls are over: their keys and values leave the card
+            Cw.pop(("window", EVERY), None)      # the whole-clip calls are over: their keys and values leave the card
         if j == 0 or (kernel is not None and j + 1 < n and early[j] != early[j + 1]):
             torch.cuda.empty_cache()             # what the weights' arrival and the constants left pooled goes back to the card, and so do the
                                                  # every-key calls' buffers before the window's calls take theirs, which are other sizes
