@@ -1,8 +1,8 @@
-# Militant Hitchhiker's Switchblade Pack (v1.6.3)
+# Militant Hitchhiker's Switchblade Pack (v1.6.4)
 
 Militant Hitchhiker's Switchblade Pack is a set of multi-function custom nodes for ComfyUI, covering text processing, prompt enhancement, model analysis/quantisation, and advanced scheduling/sampling.
 
-This release reflects Switchblade v1.6.3 (as initialised in the loader). It adds the H3 Fast Sampler and H3 Fast Decode nodes for MiniMax H3 video, alongside the nodes for GOD/ARC/ODE EMA, Flux quant, and a Groq-powered prompt enhancer.
+This release reflects Switchblade v1.6.4 (as initialised in the loader). It adds the H3 Fast Sampler and H3 Fast Decode nodes for MiniMax H3 video, alongside the nodes for GOD/ARC/ODE EMA, Flux quant, and a Groq-powered prompt enhancer.
 
 ## Installation
 
@@ -161,6 +161,9 @@ Decodes H3's video latent with H3's own video VAE, combining a chunk's tiles ins
 Contributions are welcome! Please open an issue or PR on the [GitHub repository](https://github.com/MilitantHitchhiker/MilitantHitchhiker-SwitchbladePack).
 
 ## Changelog
+
+v1.6.4
+- H3 Fast Sampler: reads how much of the card other programs hold through NVML's Python package (`nvidia-ml-py`, now in `requirements.txt`) and no longer calls `nvidia-smi`, the call the Comfy Registry flagged 1.6.2 for
 
 v1.6.3
 - H3 Fast Decode: the clip's chunks are cross-faded in the pixels over the 5 frames they share, as ComfyUI's decode does; the picture no longer steps twice in every 17 frames, which showed as artifacting and shifting in the background
