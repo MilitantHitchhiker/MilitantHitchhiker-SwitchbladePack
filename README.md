@@ -1,8 +1,8 @@
-# Militant Hitchhiker's Switchblade Pack (v1.6.2)
+# Militant Hitchhiker's Switchblade Pack (v1.6.3)
 
 Militant Hitchhiker's Switchblade Pack is a set of multi-function custom nodes for ComfyUI, covering text processing, prompt enhancement, model analysis/quantisation, and advanced scheduling/sampling.
 
-This release reflects Switchblade v1.6.2 (as initialised in the loader). It adds the H3 Fast Sampler and H3 Fast Decode nodes for MiniMax H3 video, alongside the nodes for GOD/ARC/ODE EMA, Flux quant, and a Groq-powered prompt enhancer.
+This release reflects Switchblade v1.6.3 (as initialised in the loader). It adds the H3 Fast Sampler and H3 Fast Decode nodes for MiniMax H3 video, alongside the nodes for GOD/ARC/ODE EMA, Flux quant, and a Groq-powered prompt enhancer.
 
 ## Installation
 
@@ -160,6 +160,11 @@ Decodes H3's video latent with H3's own video VAE, combining a chunk's tiles ins
 Contributions are welcome! Please open an issue or PR on the [GitHub repository](https://github.com/MilitantHitchhiker/MilitantHitchhiker-SwitchbladePack).
 
 ## Changelog
+
+v1.6.3
+- H3 Fast Decode: the clip's chunks are cross-faded in the pixels over the 5 frames they share, as ComfyUI's decode does; the picture no longer steps twice in every 17 frames, which showed as artifacting and shifting in the background
+- H3 Fast Sampler: with `int8` attention the clip is read through Comfy Kitchen's block-sparse kernel in every evaluation (1344x768 on a 4090: 5 s in 80 s against 132 s, 10 s in 227 s against 354 s)
+- Added a workflow, `examples/H3_fast_text_to_video.json`: H3 text to video with sound through both nodes
 
 v1.6.2
 - H3 Fast Sampler: the weights stay in the checkpoint file and are read onto the card ahead of the walk, so a generation no longer waits for them to load, and clips too large to fit beside them (1344x768 on a 24 GB card) now run
