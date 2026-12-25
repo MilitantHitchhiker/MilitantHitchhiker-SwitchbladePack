@@ -8,7 +8,6 @@ import json
 import math
 import queue
 import struct
-import subprocess
 import threading
 import time
 import torch
@@ -41,18 +40,11 @@ RESERVE = 13 * 2 ** 26      # 2.8 GiB held for 1.8 in use at 864x480, 6.7 for 3.
 
 def card_free(device):
     """Bytes of the card that no program holds. Under Windows PyTorch's own figure leaves out what other programs hold (it
-    reads the same with 1 GiB or 2.4 GiB of them on the card), so the driver's count is asked first."""
+    reads the same with 1 GiB or 2.4 GiB of them on the card), so the driver's count is asked, through NVML. Its Python
+    module is nvidia-ml-py, in the pack's requirements.txt; where it is missing, PyTorch's figure is all there is."""
     free, total = torch.cuda.mem_get_info(device)
     try:
-        return min(free, total - torch.cuda.device_memory_used(device))          # NVML, where its Python module is installed
-    except Exception:
-        pass
-    try:
-        i = device.index if device.index is not None else torch.cuda.current_device()
-        out = subprocess.run(["nvidia-smi", "-i", str(i), "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=10,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-        return min(free, total - int(out.strip().splitlines()[0]) * 2 ** 20)
+        return min(free, total - torch.cuda.device_memory_used(device))
     except Exception:
         return free
 

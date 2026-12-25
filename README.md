@@ -16,6 +16,7 @@ This release reflects Switchblade v1.6.3 (as initialised in the loader). It adds
 
 Notes
 - The Groq node needs the `groq` Python package (0.13.0 or newer), listed in `requirements.txt`. ComfyUI Manager installs it; after a manual clone run `pip install -r requirements.txt` with ComfyUI's Python. Without it the pack still loads and only that node is skipped.
+- `H3 Fast Sampler` asks the driver how much of the card other programs hold, through NVML's Python package `nvidia-ml-py`, also listed in `requirements.txt`. Without it the sampler still runs, on PyTorch's own figure, which under Windows leaves other programs' share out.
 - Loaded modules are defined in `__init__.py` and a `nodes.log` file is written at startup for quick discovery.
 
 ## Configuration (Groq)
