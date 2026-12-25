@@ -152,6 +152,7 @@ Decodes H3's video latent with H3's own video VAE, combining a chunk's tiles ins
 - Use `ODE EMA Sampler` → connect to `SamplerCustom` `sampler` input.
 - Use `Flux Quant Node` and `Model Analyser` → connect their `model` input to your loaded model.
 - Use `H3 Fast Sampler` with H3's text conditioning and `Empty MiniMax H3 AV Latent` → decode its `LATENT` with H3's video and audio VAEs (`H3 Fast Decode` for the video).
+- `examples/H3_fast_text_to_video.json` is that H3 wiring as a workflow: text to video with sound at 1344x768, with the prompt, the size and the length on `MiniMax H3 Reference to Video`, which also hands the sampler its empty latent. ComfyUI lists it under the pack's name in its template browser.
 - Use `Text Appender` and `Prompt Generator (Dictionary)` for pre/post text tasks in your workflow.
 
 ## Contributing
